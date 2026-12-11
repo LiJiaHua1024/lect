@@ -1,0 +1,24 @@
+[project]
+name = "lect"
+version = "0.1.0"
+description = "Fast, accurate, lightweight language identification across every dialect, sociolect, and idiolect."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+authors = [
+    { name = "LiJiaHua1024", email = "minecraft_benli@163.com" }
+]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/LiJiaHua1024/lect"
+
+[dependency-groups]
+dev = []
+bench = []
+train = []
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
