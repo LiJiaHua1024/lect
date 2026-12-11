@@ -1,0 +1,524 @@
+"""Unified baseline detector adapters for LectBench.
+
+Supports:
+- eldc (v3 C library, 60 languages)
+- lingua_high (lingua-py 2.2 full accuracy, 75 languages)
+- lingua_low (lingua-py 2.2 low-accuracy/low-memory mode, 75 languages)
+- fasttext_176_bin (Meta lid.176.bin, 176 languages, 126 MB)
+- fasttext_176_ftz (Meta lid.176.ftz, 176 languages, 917 KB)
+- openlid_v3 (HPLT/OpenLID-v3, 194 languages incl. zxx_Zxxx)
+- glotlid_v3 (cis-lmu/glotlid model_v3.bin, 2100+ labels)
+- py3langid (97 languages, normalized probabilities)
+- langdetect (55 languages, deterministic seed=0)
+"""
+
+from __future__ import annotations
+
+import os
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any
+
+import requests
+from huggingface_hub import hf_hub_download
+
+from bench.metrics import Prediction
+from bench.taxonomy import ISO3_TO_ISO1, canonicalize_general, normalize_raw_label
+
+MODELS_DIR = Path(__file__).resolve().parent / "models"
+
+
+def _download_file(url: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    with requests.get(url, stream=True, timeout=120) as resp:
+        resp.raise_for_status()
+        with tmp.open("wb") as fh:
+            for chunk in resp.iter_content(chunk_size=1 << 20):
+                if chunk:
+                    fh.write(chunk)
+    os.replace(tmp, dest)
+    return dest
+
+
+class DetectorAdapter(ABC):
+    name: str
+    display_name: str
+    supports_subset: bool = False
+    model_size_mb: float | None = None
+
+    @abstractmethod
+    def load(self) -> None: ...
+
+    @abstractmethod
+    def supported_labels(self) -> set[str]: ...
+
+    @abstractmethod
+    def predict_one(self, sample_id: str, text: str) -> Prediction: ...
+
+    def predict_with_candidates(
+        self,
+        sample_id: str,
+        text: str,
+        candidates: list[str],
+    ) -> Prediction:
+        """Predict restricting/re-ranking to given canonical candidate labels."""
+        pred = self.predict_one(sample_id, text)
+        if not pred.top_k:
+            return pred
+        cand_general = {canonicalize_general(c): c for c in candidates}
+        cand_set = set(candidates)
+        for lbl, prob in pred.top_k:
+            if lbl in cand_set:
+                return Prediction(sample_id=sample_id, pred=lbl, prob=prob, top_k=pred.top_k, raw_label=pred.raw_label)
+            cg = canonicalize_general(lbl)
+            if cg in cand_general and not cand_general[cg].endswith("_Latn"):
+                return Prediction(
+                    sample_id=sample_id,
+                    pred=cand_general[cg],
+                    prob=prob,
+                    top_k=pred.top_k,
+                    raw_label=pred.raw_label,
+                )
+        return pred
+
+
+class EldcAdapter(DetectorAdapter):
+    name = "eldc"
+    display_name = "eldc 0.4.0 (C v3, 60 langs)"
+    supports_subset = True
+
+    def __init__(self) -> None:
+        self._eldc: Any = None
+        self._inst: Any = None
+        self._subset_cache: dict[tuple[str, ...], Any] = {}
+
+    def load(self) -> None:
+        import eldc
+
+        self._eldc = eldc
+        eldc.init()
+        self._inst = eldc.instance()
+        self._inst.set_scheme("iso639-2t")
+        self._inst.set_scores(10)
+        pkg_dir = Path(eldc.__file__).resolve().parent
+        total_bytes = sum(p.stat().st_size for p in pkg_dir.rglob("*") if p.is_file())
+        self.model_size_mb = round(total_bytes / (1024 * 1024), 2)
+
+    def supported_labels(self) -> set[str]:
+        out: set[str] = set()
+        for code in self._eldc.LANGUAGES_ISO2T:
+            lbl = normalize_raw_label(code)
+            if lbl:
+                out.add(lbl)
+        return out
+
+    def predict_one(self, sample_id: str, text: str) -> Prediction:
+        r = self._inst.detect_details(text)
+        raw = r.language
+        lbl = normalize_raw_label(raw)
+        scores = r.scores or {}
+        top_k: list[tuple[str, float]] = []
+        for k, v in scores.items():
+            nl = normalize_raw_label(k)
+            if nl:
+                top_k.append((nl, float(v)))
+        top_k.sort(key=lambda x: x[1], reverse=True)
+        prob = float(scores.get(raw, top_k[0][1])) if top_k else None
+        return Prediction(
+            sample_id=sample_id,
+            pred=lbl,
+            prob=prob,
+            is_reliable=bool(r.reliable),
+            top_k=top_k,
+            raw_label=raw,
+        )
+
+    def predict_with_candidates(self, sample_id: str, text: str, candidates: list[str]) -> Prediction:
+        iso1_set = []
+        valid_iso1 = set(self._eldc.LANGUAGES)
+        for c in candidates:
+            if c.endswith("_Latn"):
+                lang3 = c.split("_")[0]
+                if lang3 in ("zho", "jpn", "kor", "hin", "urd", "ara", "rus", "ukr", "ell", "fas", "tha"):
+                    continue
+            lang3 = canonicalize_general(c)
+            i1 = ISO3_TO_ISO1.get(lang3)
+            if i1 and i1 in valid_iso1 and i1 not in iso1_set:
+                iso1_set.append(i1)
+        if not iso1_set:
+            return self.predict_one(sample_id, text)
+        key = tuple(sorted(iso1_set))
+        sub = self._subset_cache.get(key)
+        if sub is None:
+            sub = self._eldc.instance()
+            sub.set_scheme("iso639-2t")
+            sub.set_scores(5)
+            sub.set_languages(list(key))
+            self._subset_cache[key] = sub
+        r = sub.detect_details(text)
+        lbl = normalize_raw_label(r.language)
+        scores = r.scores or {}
+        prob = float(scores.get(r.language, 0.0)) if scores else None
+        return Prediction(sample_id=sample_id, pred=lbl, prob=prob, is_reliable=bool(r.reliable), raw_label=r.language)
+
+
+class LinguaAdapter(DetectorAdapter):
+    supports_subset = True
+
+    def __init__(self, *, low_accuracy: bool = False) -> None:
+        self.low_accuracy = low_accuracy
+        self.name = "lingua_low" if low_accuracy else "lingua_high"
+        self.display_name = (
+            "lingua 2.2 (low-accuracy, 75 langs)"
+            if low_accuracy
+            else "lingua 2.2 (high-accuracy, 75 langs)"
+        )
+        self._lingua: Any = None
+        self._detector: Any = None
+        self._iso3_to_lang: dict[str, Any] = {}
+        self._subset_cache: dict[tuple[str, ...], Any] = {}
+
+    def load(self) -> None:
+        import lingua
+
+        self._lingua = lingua
+        builder = lingua.LanguageDetectorBuilder.from_all_languages()
+        if self.low_accuracy:
+            builder = builder.with_low_accuracy_mode()
+        self._detector = builder.with_preloaded_language_models().build()
+        for lang in lingua.Language.all():
+            self._iso3_to_lang[lang.iso_code_639_3.name.lower()] = lang
+        pkg_dir = Path(lingua.__file__).resolve().parent
+        total_bytes = sum(p.stat().st_size for p in pkg_dir.rglob("*") if p.is_file())
+        self.model_size_mb = round(total_bytes / (1024 * 1024), 2)
+
+    def supported_labels(self) -> set[str]:
+        out: set[str] = set()
+        for code in self._iso3_to_lang:
+            lbl = normalize_raw_label(code)
+            if lbl:
+                out.add(lbl)
+        return out
+
+    def predict_one(self, sample_id: str, text: str) -> Prediction:
+        vals = self._detector.compute_language_confidence_values(text)
+        if not vals:
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
+        top_k: list[tuple[str, float]] = []
+        for cv in vals[:10]:
+            code3 = cv.language.iso_code_639_3.name.lower()
+            nl = normalize_raw_label(code3)
+            if nl:
+                top_k.append((nl, float(cv.value)))
+        top_lbl, top_prob = top_k[0]
+        return Prediction(
+            sample_id=sample_id,
+            pred=top_lbl,
+            prob=top_prob,
+            is_reliable=top_prob >= 0.5,
+            top_k=top_k,
+            raw_label=vals[0].language.iso_code_639_3.name.lower(),
+        )
+
+    def predict_with_candidates(self, sample_id: str, text: str, candidates: list[str]) -> Prediction:
+        langs = []
+        key_codes = []
+        for c in candidates:
+            lang3 = c.split("_")[0]
+            if c.endswith("_Latn") and lang3 in ("zho", "jpn", "kor", "hin", "urd", "ara", "rus", "ukr", "ell", "fas", "tha"):
+                continue
+            cand_iso3 = lang3 if lang3 in self._iso3_to_lang else canonicalize_general(c)
+            if cand_iso3 in self._iso3_to_lang and cand_iso3 not in key_codes:
+                key_codes.append(cand_iso3)
+                langs.append(self._iso3_to_lang[cand_iso3])
+        if len(langs) < 2:
+            return super().predict_with_candidates(sample_id, text, candidates)
+        cache_key = tuple(sorted(key_codes))
+        det = self._subset_cache.get(cache_key)
+        if det is None:
+            builder = self._lingua.LanguageDetectorBuilder.from_languages(*langs)
+            if self.low_accuracy:
+                builder = builder.with_low_accuracy_mode()
+            det = builder.build()
+            self._subset_cache[cache_key] = det
+        vals = det.compute_language_confidence_values(text)
+        if not vals:
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False)
+        code3 = vals[0].language.iso_code_639_3.name.lower()
+        return Prediction(
+            sample_id=sample_id,
+            pred=normalize_raw_label(code3),
+            prob=float(vals[0].value),
+            raw_label=code3,
+        )
+
+
+class FastTextBaseAdapter(DetectorAdapter):
+    supports_subset = True
+
+    def __init__(self, *, name: str, display_name: str) -> None:
+        self.name = name
+        self.display_name = display_name
+        self._model: Any = None
+        self._labels: set[str] = set()
+        self._model_path: Path | None = None
+
+    @abstractmethod
+    def _ensure_model_path(self) -> Path: ...
+
+    def load(self) -> None:
+        import fasttext
+
+        self._model_path = self._ensure_model_path()
+        self.model_size_mb = round(self._model_path.stat().st_size / (1024 * 1024), 2)
+        self._model = fasttext.load_model(str(self._model_path))
+        self._labels = set()
+        raw_labels, _ = self._model.predict("a", k=-1, threshold=-1.0)
+        for raw in raw_labels:
+            nl = normalize_raw_label(raw)
+            if nl:
+                self._labels.add(nl)
+
+    def supported_labels(self) -> set[str]:
+        return set(self._labels)
+
+    def predict_one(self, sample_id: str, text: str) -> Prediction:
+        cleaned = text.replace("\r", " ").replace("\n", " ").strip()
+        if not cleaned:
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
+        raw_labels, probs = self._model.predict(cleaned, k=10)
+        top_k: list[tuple[str, float]] = []
+        for rl, pr in zip(raw_labels, probs):
+            nl = normalize_raw_label(rl)
+            if nl:
+                top_k.append((nl, float(pr)))
+        if not top_k:
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
+        pred_lbl, pred_prob = top_k[0]
+        return Prediction(
+            sample_id=sample_id,
+            pred=pred_lbl,
+            prob=pred_prob,
+            is_reliable=(pred_lbl not in ("zxx_Zxxx", "und_Zyyy") and pred_prob >= 0.5),
+            top_k=top_k,
+            raw_label=raw_labels[0],
+        )
+
+    def predict_with_candidates(self, sample_id: str, text: str, candidates: list[str]) -> Prediction:
+        cleaned = text.replace("\r", " ").replace("\n", " ").strip()
+        if not cleaned:
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
+        raw_labels, probs = self._model.predict(cleaned, k=-1, threshold=-1.0)
+        cand_set = set(candidates)
+        cand_general = {canonicalize_general(c): c for c in candidates if not (c.endswith("_Latn") and canonicalize_general(c).endswith("_Latn"))}
+        matched: list[tuple[str, float, str]] = []
+        for rl, pr in zip(raw_labels, probs):
+            nl = normalize_raw_label(rl)
+            if not nl:
+                continue
+            if nl in cand_set:
+                matched.append((nl, float(pr), rl))
+            else:
+                cg = canonicalize_general(nl)
+                if cg in cand_general:
+                    matched.append((cand_general[cg], float(pr), rl))
+        if not matched:
+            return self.predict_one(sample_id, text)
+        denom = sum(p for _, p, _ in matched) or 1.0
+        best_lbl, best_p, best_raw = matched[0]
+        return Prediction(
+            sample_id=sample_id,
+            pred=best_lbl,
+            prob=float(best_p / denom),
+            top_k=[(lbl, float(p / denom)) for lbl, p, _ in matched[:5]],
+            raw_label=best_raw,
+        )
+
+
+class FastText176Adapter(FastTextBaseAdapter):
+    def __init__(self, *, quantized: bool = False) -> None:
+        self.quantized = quantized
+        if quantized:
+            super().__init__(name="fasttext_176_ftz", display_name="fastText lid.176.ftz (917 KB, 176 langs)")
+        else:
+            super().__init__(name="fasttext_176_bin", display_name="fastText lid.176.bin (126 MB, 176 langs)")
+
+    def _ensure_model_path(self) -> Path:
+        fname = "lid.176.ftz" if self.quantized else "lid.176.bin"
+        url = f"https://dl.fbaipublicfiles.com/fasttext/supervised-models/{fname}"
+        return _download_file(url, MODELS_DIR / fname)
+
+
+class OpenLIDv3Adapter(FastTextBaseAdapter):
+    def __init__(self) -> None:
+        super().__init__(name="openlid_v3", display_name="OpenLID-v3 (HPLT 2026, 194 langs + zxx)")
+
+    def _ensure_model_path(self) -> Path:
+        p = hf_hub_download("HPLT/OpenLID-v3", "openlid-v3.bin", revision="6b956048")
+        return Path(p)
+
+
+class GlotLIDAdapter(FastTextBaseAdapter):
+    def __init__(self, *, filename: str = "model_v4.bin") -> None:
+        self.filename = filename
+        ver = filename.replace("model_", "").replace(".bin", "")
+        super().__init__(name=f"glotlid_{ver}", display_name=f"GlotLID {ver} (fastText, 2100+ labels)")
+
+    def _ensure_model_path(self) -> Path:
+        p = hf_hub_download("cis-lmu/glotlid", self.filename, revision="bd7574ed")
+        return Path(p)
+
+
+class Py3LangidAdapter(DetectorAdapter):
+    name = "py3langid"
+    display_name = "py3langid 0.4 (Naive Bayes)"
+    supports_subset = True
+
+    def __init__(self) -> None:
+        self._ident: Any = None
+        self._model_file: Any = None
+        self._cls_cls: Any = None
+        self._lang_codes: list[str] = []
+        self._subset_cache: dict[tuple[str, ...], Any] = {}
+
+    def load(self) -> None:
+        import py3langid
+        from py3langid.langid import MODEL_FILE, LanguageIdentifier
+
+        self._model_file = MODEL_FILE
+        self._cls_cls = LanguageIdentifier
+        self._ident = LanguageIdentifier.from_model_file(MODEL_FILE, norm_probs=True)
+        self._lang_codes = list(self._ident.nb_classes)
+        self.display_name = f"py3langid 0.4 (Naive Bayes, {len(self._lang_codes)} langs)"
+        mpath = Path(py3langid.__file__).resolve().parent / MODEL_FILE
+        if mpath.exists():
+            self.model_size_mb = round(mpath.stat().st_size / (1024 * 1024), 2)
+
+    def supported_labels(self) -> set[str]:
+        out: set[str] = set()
+        for code in self._lang_codes:
+            nl = normalize_raw_label(code)
+            if nl:
+                out.add(nl)
+        return out
+
+    def predict_one(self, sample_id: str, text: str) -> Prediction:
+        if not text.strip():
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
+        ranked = self._ident.rank(text)[:10]
+        top_k: list[tuple[str, float]] = []
+        for raw, prob in ranked:
+            nl = normalize_raw_label(raw)
+            if nl:
+                top_k.append((nl, float(prob)))
+        if not top_k:
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
+        raw_top, prob_top = ranked[0]
+        return Prediction(
+            sample_id=sample_id,
+            pred=top_k[0][0],
+            prob=float(prob_top),
+            is_reliable=float(prob_top) >= 0.5,
+            top_k=top_k,
+            raw_label=raw_top,
+        )
+
+    def predict_with_candidates(self, sample_id: str, text: str, candidates: list[str]) -> Prediction:
+        valid = set(self._lang_codes)
+        matched_codes: list[str] = []
+        for c in candidates:
+            lang3 = c.split("_")[0]
+            if c.endswith("_Latn") and lang3 in ("zho", "jpn", "kor", "hin", "urd", "ara", "rus", "ukr", "ell", "fas", "tha"):
+                continue
+            cg = canonicalize_general(c)
+            i1 = ISO3_TO_ISO1.get(cg)
+            if i1 and i1 in valid and i1 not in matched_codes:
+                matched_codes.append(i1)
+            elif cg in valid and cg not in matched_codes:
+                matched_codes.append(cg)
+        if not matched_codes:
+            return self.predict_one(sample_id, text)
+        key = tuple(sorted(matched_codes))
+        ident = self._subset_cache.get(key)
+        if ident is None:
+            ident = self._cls_cls.from_model_file(self._model_file, norm_probs=True)
+            ident.set_languages(list(key))
+            self._subset_cache[key] = ident
+        raw, prob = ident.classify(text)
+        return Prediction(sample_id=sample_id, pred=normalize_raw_label(raw), prob=float(prob), raw_label=raw)
+
+
+class LangDetectAdapter(DetectorAdapter):
+    name = "langdetect"
+    display_name = "langdetect 1.0.9 (55 langs)"
+    supports_subset = False
+
+    def __init__(self) -> None:
+        self._detect_langs: Any = None
+        self._exc: Any = None
+        self._langs: list[str] = []
+
+    def load(self) -> None:
+        import langdetect
+        from langdetect import DetectorFactory, detect_langs
+        from langdetect.lang_detect_exception import LangDetectException
+
+        DetectorFactory.seed = 0
+        self._detect_langs = detect_langs
+        self._exc = LangDetectException
+        prof_dir = Path(langdetect.__file__).resolve().parent / "profiles"
+        self._langs = [p.name for p in prof_dir.iterdir() if p.is_file()]
+        total_bytes = sum(p.stat().st_size for p in prof_dir.iterdir() if p.is_file())
+        self.model_size_mb = round(total_bytes / (1024 * 1024), 2)
+
+    def supported_labels(self) -> set[str]:
+        out: set[str] = set()
+        for code in self._langs:
+            nl = normalize_raw_label(code)
+            if nl:
+                out.add(nl)
+        return out
+
+    def predict_one(self, sample_id: str, text: str) -> Prediction:
+        from langdetect import DetectorFactory
+
+        DetectorFactory.seed = 0
+        try:
+            res = self._detect_langs(text)
+        except self._exc:
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
+        if not res:
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
+        top_k: list[tuple[str, float]] = []
+        for item in res:
+            nl = normalize_raw_label(item.lang)
+            if nl:
+                top_k.append((nl, float(item.prob)))
+        if not top_k:
+            return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
+        return Prediction(
+            sample_id=sample_id,
+            pred=top_k[0][0],
+            prob=top_k[0][1],
+            is_reliable=top_k[0][1] >= 0.5,
+            top_k=top_k,
+            raw_label=res[0].lang,
+        )
+
+
+def build_registry() -> dict[str, DetectorAdapter]:
+    adapters: list[DetectorAdapter] = [
+        EldcAdapter(),
+        LinguaAdapter(low_accuracy=False),
+        LinguaAdapter(low_accuracy=True),
+        FastText176Adapter(quantized=True),
+        FastText176Adapter(quantized=False),
+        OpenLIDv3Adapter(),
+        GlotLIDAdapter(filename="model_v4.bin"),
+        Py3LangidAdapter(),
+        LangDetectAdapter(),
+    ]
+    return {a.name: a for a in adapters}

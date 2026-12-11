@@ -15,7 +15,10 @@ wheels/
 data/
 checkpoints/
 runs/
+bench/models/
+bench/reports/raw/
 *.pt
 *.pth
 *.bin
+*.ftz
 *.safetensors
