@@ -521,4 +521,10 @@ def build_registry() -> dict[str, DetectorAdapter]:
         Py3LangidAdapter(),
         LangDetectAdapter(),
     ]
+    try:
+        from train.eval_adapter import discover_pilot_adapters
+    except ImportError:
+        pass
+    else:
+        adapters.extend(discover_pilot_adapters())
     return {a.name: a for a in adapters}

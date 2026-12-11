@@ -1,0 +1,111 @@
+"""Unit tests for Phase 1 training features, romanizers, models, and INT8 export."""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from bench.taxonomy import V1_CORE_ROMANIZED_LABELS
+from train.augment import apply_antspeak, apply_homoglyphs, apply_leetspeak, generate_und_sample, generate_zxx_sample
+from train.eval_adapter import LectHashInt8Adapter
+from train.features import BYTE_PAD_ID, DEFAULT_MAX_BYTES, extract_byte_ids, extract_hash_ids, extract_struct_features
+from train.models import ByteCNNNet, HashLinearNet, HybridNet
+from train.romanize import romanize_sample
+from train.script_guard import D_STRUCT, NUM_CLASSES, passes_native_purity
+from train.train_ablation import export_hashlinear_int8
+
+
+def test_struct_features_and_purity() -> None:
+    f = extract_struct_features("Hello world! 123 def foo(x): return x")
+    assert f.shape == (D_STRUCT,)
+    assert np.all(np.isfinite(f))
+    assert not passes_native_purity("Posting in language:\nFFFFFFFFFFFFFFFFFFFF", "yue_Hant", strict_web=True)
+    assert passes_native_purity("你今日食咗飯未呀？我哋去飲茶好唔好？", "yue_Hant", strict_web=True)
+    assert passes_native_purity("今天天气很好，我们去公园散步吧。", "zho_Hans", strict_web=True)
+    assert not passes_native_purity("今天天气很好，我们去公园散步吧。", "zho_Hant", strict_web=True)
+
+
+def test_hash_features_antspeak_and_bounds() -> None:
+    normal_ids = extract_hash_ids("hello world", num_buckets=1024)
+    ant_ids = extract_hash_ids("h e l l o  w o r l d", num_buckets=1024)
+    assert 1 <= len(normal_ids) <= 384
+    assert 1 <= len(ant_ids) <= 384
+    assert all(0 <= x < 1024 for x in normal_ids + ant_ids)
+    # Long input remains strictly bounded
+    long_ids = extract_hash_ids("hello world " * 500, num_buckets=1024)
+    assert len(long_ids) <= 384
+
+
+def test_romanizers_cover_all_15_targets() -> None:
+    rng = random.Random(123)
+    samples = {
+        "zho_Latn": "你在干嘛呢今天去不去吃饭",
+        "jpn_Latn": "ちょっと待ってください",
+        "kor_Latn": "안녕하세요 정말 감사합니다",
+        "hin_Latn": "नमस्ते आप कैसे हैं",
+        "urd_Latn": "السلام علیکم کیا حال ہے",
+        "ben_Latn": "নমস্কার আপনি কেমন আছেন",
+        "tam_Latn": "வணக்கம் நீங்கள் எப்படி இருக்கிறீர்கள்",
+        "tel_Latn": "నమస్కారం మీరు ఎలా ఉన్నారు",
+        "ara_Latn": "السلام عليكم كيف الحال",
+        "rus_Latn": "Привет, как дела?",
+        "ukr_Latn": "Привіт, як справи?",
+        "ell_Latn": "Καλημέρα τι κάνεις",
+        "fas_Latn": "سلام خوبی ممنون",
+        "tha_Latn": "สวัสดีครับ ขอบคุณครับ",
+        "bul_Latn": "Здравей, как си?",
+    }
+    assert set(samples.keys()) == set(V1_CORE_ROMANIZED_LABELS)
+    for lbl, txt in samples.items():
+        out = romanize_sample(txt, lbl, rng)
+        assert len(out) >= 3, f"Empty romanization for {lbl}"
+        assert any(c.isascii() and c.isalpha() for c in out), f"Non-Latin output for {lbl}: {out!r}"
+
+
+def test_augment_generators() -> None:
+    rng = random.Random(99)
+    assert len(apply_leetspeak("hello world", rng, prob=1.0)) == 11
+    assert len(apply_homoglyphs("hello", rng, prob=1.0)) == 5
+    assert " " in apply_antspeak("hello", rng)
+    for _ in range(20):
+        assert len(generate_zxx_sample(rng)) >= 3
+        assert len(generate_und_sample(rng)) >= 1
+
+
+def test_models_forward_and_int8_parity(tmp_path: Path) -> None:
+    text = "ni zai gan ma ne?"
+    hids = extract_hash_ids(text, num_buckets=2048)
+    h_t = torch.tensor(hids, dtype=torch.long)
+    off_t = torch.tensor([0], dtype=torch.long)
+    b_np = extract_byte_ids(text)
+    assert b_np.shape == (DEFAULT_MAX_BYTES,)
+    assert int(b_np[-1]) == BYTE_PAD_ID
+    b_t = torch.from_numpy(b_np.astype(np.int64)).unsqueeze(0)
+    st_t = torch.from_numpy(extract_struct_features(text)).unsqueeze(0)
+
+    for model in (
+        HashLinearNet(num_buckets=2048, embed_dim=32, hidden_dim=64),
+        ByteCNNNet(byte_embed_dim=16, branch_channels=16, cnn_out_dim=32, hidden_dim=64),
+        HybridNet(num_buckets=2048, hash_dim=32, byte_embed_dim=16, branch_channels=16, cnn_out_dim=32, hidden_dim=64),
+    ):
+        model.eval()
+        with torch.no_grad():
+            logits = model(h_t, off_t, b_t, st_t)
+        assert logits.shape == (1, NUM_CLASSES)
+        assert torch.all(torch.isfinite(logits))
+
+    # Verify HashLinear FP32 vs pure-NumPy INT8 export logit parity
+    m_hash = HashLinearNet(num_buckets=2048, embed_dim=32, hidden_dim=64).eval()
+    with torch.no_grad():
+        fp32_logits = m_hash(h_t, off_t, b_t, st_t).squeeze(0).numpy()
+    npz_path = tmp_path / "hash_int8.npz"
+    export_hashlinear_int8(m_hash, npz_path, rel_thresh=0.35)
+    adapter = LectHashInt8Adapter("test_int8", npz_path)
+    adapter.load()
+    int8_logits = adapter.compute_logits(text)
+    assert np.allclose(fp32_logits, int8_logits, atol=5e-2), f"Max diff: {np.max(np.abs(fp32_logits - int8_logits))}"
+    pred = adapter.predict_with_candidates("id1", text, ["zho_Latn", "eng_Latn"])
+    assert pred.pred in ("zho_Latn", "eng_Latn")
