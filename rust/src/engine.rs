@@ -161,14 +161,14 @@ impl LectEngine {
         let (st_feats, char_len) = extract_struct_features(text, &mut ws.feat);
 
         // Stage2-only diagnostic mode
-        if mode == InferenceMode::Stage2Only {
-            if let Some(s2) = &self.s2 {
-                self.stage2_calls.fetch_add(1, Ordering::Relaxed);
-                extract_var_byte_ids_into(text, s2.max_bytes, &mut ws.feat);
-                let np = s2.forward(&self.bundle, &ws.feat.byte_ids, &st_feats, &mut ws.s2, &mut ws.logits1);
-                let rel_th = h.stage2.as_ref().map(|m| m.rel_thresh).unwrap_or(h.stage1.rel_thresh);
-                return (rel_th, np, true);
-            }
+        if mode == InferenceMode::Stage2Only
+            && let Some(s2) = &self.s2
+        {
+            self.stage2_calls.fetch_add(1, Ordering::Relaxed);
+            extract_var_byte_ids_into(text, s2.max_bytes, &mut ws.feat);
+            let np = s2.forward(&self.bundle, &ws.feat.byte_ids, &st_feats, &mut ws.s2, &mut ws.logits1);
+            let rel_th = h.stage2.as_ref().map(|m| m.rel_thresh).unwrap_or(h.stage1.rel_thresh);
+            return (rel_th, np, true);
         }
 
         // Always compute Stage-1 first
@@ -241,34 +241,34 @@ impl LectEngine {
             }
 
             // Optional candidate subset filtering
-            if let Some(cands) = candidates {
-                if !cands.is_empty() {
-                    let mut sub_logits: Vec<f32> = Vec::with_capacity(cands.len());
-                    for &idx in cands {
-                        sub_logits.push(ws.logits1[idx]);
-                    }
-                    let mut sub_probs = Vec::with_capacity(cands.len());
-                    softmax_into(&sub_logits, &mut sub_probs);
-                    let mut pairs: Vec<(usize, f32)> = cands
-                        .iter()
-                        .copied()
-                        .zip(sub_probs.into_iter())
-                        .collect();
-                    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    let k = top_k.max(1).min(pairs.len());
-                    let top: Vec<(String, f32)> = pairs[..k]
-                        .iter()
-                        .map(|&(idx, p)| (labels[idx].clone(), p))
-                        .collect();
-                    let (best_lbl, best_p) = top[0].clone();
-                    return DetectionResult {
-                        label: best_lbl,
-                        prob: best_p,
-                        is_reliable: best_p >= rel_th,
-                        used_stage2: used_s2,
-                        top_k: top,
-                    };
+            if let Some(cands) = candidates
+                && !cands.is_empty()
+            {
+                let mut sub_logits: Vec<f32> = Vec::with_capacity(cands.len());
+                for &idx in cands {
+                    sub_logits.push(ws.logits1[idx]);
                 }
+                let mut sub_probs = Vec::with_capacity(cands.len());
+                softmax_into(&sub_logits, &mut sub_probs);
+                let mut pairs: Vec<(usize, f32)> = cands
+                    .iter()
+                    .copied()
+                    .zip(sub_probs)
+                    .collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let k = top_k.max(1).min(pairs.len());
+                let top: Vec<(String, f32)> = pairs[..k]
+                    .iter()
+                    .map(|&(idx, p)| (labels[idx].clone(), p))
+                    .collect();
+                let (best_lbl, best_p) = top[0].clone();
+                return DetectionResult {
+                    label: best_lbl,
+                    prob: best_p,
+                    is_reliable: best_p >= rel_th,
+                    used_stage2: used_s2,
+                    top_k: top,
+                };
             }
 
             // Full 122-class softmax + optional Stage-2 binary noise head fusion

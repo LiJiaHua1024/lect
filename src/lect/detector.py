@@ -9,15 +9,25 @@ from pathlib import Path
 
 from lect._core import NativeEngine
 from lect.aliases import LabelResolver
+from lect.download import MODEL_SPECS, ModelVariant, cache_dir, download_model
 from lect.types import Candidate, Detection, Mode
 
-DEFAULT_MODEL_FILENAME = "lect_v2b.lect"
+DEFAULT_MODEL_FILENAME = MODEL_SPECS["default"].filename
 _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_DETECTOR: Detector | None = None
 
 
-def resolve_model_path(model_path: str | os.PathLike[str] | None = None) -> Path:
-    """Locate a `.lect` model bundle across explicit arg, env var, package dir, repo, and cache."""
+def resolve_model_path(
+    model_path: str | os.PathLike[str] | None = None,
+    *,
+    variant: ModelVariant = "default",
+    auto_download: bool = True,
+) -> Path:
+    """Locate a `.lect` model bundle across explicit arg, env var, package dir, repo, and cache.
+
+    When `auto_download=True` (default), automatically downloads and SHA-256 verifies the
+    official bundle into `cache_dir()` if no local copy is found.
+    """
     if model_path is not None:
         p = Path(model_path)
         if not p.exists():
@@ -31,22 +41,26 @@ def resolve_model_path(model_path: str | os.PathLike[str] | None = None) -> Path
             return p
         raise FileNotFoundError(f"LECT_MODEL_PATH points to missing file: {p}")
 
+    fname = MODEL_SPECS[variant].filename
     pkg_dir = Path(__file__).resolve().parent
     search_paths = (
-        pkg_dir / "models" / DEFAULT_MODEL_FILENAME,
-        pkg_dir.parents[1] / "models" / DEFAULT_MODEL_FILENAME,
-        Path.cwd() / "models" / DEFAULT_MODEL_FILENAME,
-        Path.home() / ".cache" / "lect" / DEFAULT_MODEL_FILENAME,
+        pkg_dir / "models" / fname,
+        pkg_dir.parents[1] / "models" / fname,
+        Path.cwd() / "models" / fname,
+        cache_dir() / fname,
     )
     for cand in search_paths:
         if cand.exists():
             return cand
 
+    if auto_download:
+        return download_model(variant, show_progress=False)
+
     searched = "\n  - ".join(str(c) for c in search_paths)
     raise FileNotFoundError(
-        f"Could not find default lect model bundle '{DEFAULT_MODEL_FILENAME}'.\n"
+        f"Could not find lect model bundle '{fname}'.\n"
         f"Searched:\n  - {searched}\n"
-        "Set LECT_MODEL_PATH=/path/to/lect_v2b.lect or pass model_path= to Detector(...)."
+        "Run `lect download`, pass auto_download=True, or set LECT_MODEL_PATH=/path/to/lect_v2b.lect."
     )
 
 
@@ -58,8 +72,9 @@ class Detector:
         model_path: str | os.PathLike[str] | None = None,
         *,
         mode: Mode = "auto",
+        auto_download: bool = True,
     ) -> None:
-        self._path = resolve_model_path(model_path)
+        self._path = resolve_model_path(model_path, auto_download=auto_download)
         self._engine = NativeEngine(self._path)
         self._default_mode: Mode = mode
         self._labels: tuple[str, ...] = tuple(self._engine.labels)

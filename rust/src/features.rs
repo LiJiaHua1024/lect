@@ -781,15 +781,13 @@ pub fn extract_struct_features(text: &str, ws: &mut FeatureWorkspace) -> ([f32; 
 
     // [49] Short alphanumeric code / license plate / date pattern
     let mut short_code = 0.0f32;
-    if m <= 24 {
-        if digits >= 2 && latn_total == 0 && (code_p + prose_p) >= 1 {
-            short_code = 1.0;
-        } else if digits >= 2
-            && latn_total >= 1
+    if m <= 24 && digits >= 2 {
+        let is_pure_date_or_num = latn_total == 0 && (code_p + prose_p) >= 1;
+        let is_alnum_plate = latn_total >= 1
             && n_tok <= 3
             && (((upper as f32) / (cased.max(1) as f32)) >= 0.70
-                || ((digits as f32) / ((digits + latn_total).max(1) as f32)) >= 0.35)
-        {
+                || ((digits as f32) / ((digits + latn_total).max(1) as f32)) >= 0.35);
+        if is_pure_date_or_num || is_alnum_plate {
             short_code = 1.0;
         }
     }

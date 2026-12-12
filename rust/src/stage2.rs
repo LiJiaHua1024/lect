@@ -188,8 +188,8 @@ impl Stage2Spans {
             // 1. Zero-padded embedding lookup
             ws.x_pad.clear();
             ws.x_pad.resize((valid_len + 6) * e_dim, 0.0f32);
-            for t in 0..valid_len {
-                let bid = byte_ids[t] as usize;
+            for (t, &b) in byte_ids.iter().enumerate().take(valid_len) {
+                let bid = b as usize;
                 let src = &embed_w[bid * e_dim..(bid + 1) * e_dim];
                 let dst = &mut ws.x_pad[(t + 3) * e_dim..(t + 4) * e_dim];
                 dst.copy_from_slice(src);

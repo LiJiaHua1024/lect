@@ -240,9 +240,9 @@ mod avx2_impl {
     #[inline]
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn fast_exp_ps_avx2(x: __m256) -> __m256 {
-        let log2e = _mm256_set1_ps(1.4426950408889634f32);
-        let ln2_hi = _mm256_set1_ps(0.693359375f32);
-        let ln2_lo = _mm256_set1_ps(-2.12194440e-4f32);
+        let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+        let ln2_hi = _mm256_set1_ps(710.0_f32 / 1024.0_f32);
+        let ln2_lo = _mm256_set1_ps(-2.121_944_4e-4_f32);
         let k_f = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
         let r = _mm256_fnmadd_ps(k_f, ln2_lo, _mm256_fnmadd_ps(k_f, ln2_hi, x));
 

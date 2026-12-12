@@ -28,7 +28,9 @@ fn parse_mode(mode: &str) -> PyResult<InferenceMode> {
     }
 }
 
-fn to_py_tuple(res: DetectionResult) -> (String, f32, bool, bool, Vec<(String, f32)>) {
+type PyDetectionTuple = (String, f32, bool, bool, Vec<(String, f32)>);
+
+fn to_py_tuple(res: DetectionResult) -> PyDetectionTuple {
     (res.label, res.prob, res.is_reliable, res.used_stage2, res.top_k)
 }
 
@@ -80,7 +82,7 @@ impl NativeEngine {
         top_k: usize,
         candidates: Option<Vec<String>>,
         priors: Option<HashMap<String, f32>>,
-    ) -> PyResult<(String, f32, bool, bool, Vec<(String, f32)>)> {
+    ) -> PyResult<PyDetectionTuple> {
         let m = parse_mode(mode)?;
         let cand_idx: Option<Vec<usize>> = candidates.map(|cs| {
             cs.iter()
@@ -118,7 +120,7 @@ impl NativeEngine {
         top_k: usize,
         candidates: Option<Vec<String>>,
         priors: Option<HashMap<String, f32>>,
-    ) -> PyResult<Vec<(String, f32, bool, bool, Vec<(String, f32)>)>> {
+    ) -> PyResult<Vec<PyDetectionTuple>> {
         let m = parse_mode(mode)?;
         let cand_idx: Option<Vec<usize>> = candidates.map(|cs| {
             cs.iter()

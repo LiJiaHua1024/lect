@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import http.server
+import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -10,6 +14,8 @@ import pytest
 import lect
 from lect._core import casefold_py
 from lect.aliases import LabelResolver
+from lect.cli import main as cli_main
+from lect.download import MODEL_SPECS, ModelSpec, build_mirror_urls, download_model
 
 BUNDLE_PATH = Path(__file__).resolve().parents[1] / "models" / "lect_v2b.lect"
 HAS_BUNDLE = BUNDLE_PATH.exists()
@@ -122,3 +128,100 @@ def test_multithreaded_concurrent_detection() -> None:
     with ThreadPoolExecutor(max_workers=8) as ex:
         results = list(ex.map(_run, inputs))
     assert all(results)
+
+
+def test_mirror_url_building(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LECT_MIRROR_URLS", raising=False)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    urls = build_mirror_urls("lect_v2b.lect")
+    assert urls[0].startswith("https://huggingface.co/LiJiaHua1024/lect/resolve/main/")
+    assert urls[1].startswith("https://github.com/LiJiaHua1024/lect/releases/download/")
+
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com/")
+    urls_cn = build_mirror_urls("lect_v2b.lect")
+    assert urls_cn[0] == "https://hf-mirror.com/LiJiaHua1024/lect/resolve/main/lect_v2b.lect"
+
+    monkeypatch.setenv("LECT_MIRROR_URLS", "https://intranet.corp/models")
+    assert build_mirror_urls("lect_v2b.lect") == ["https://intranet.corp/models/lect_v2b.lect"]
+
+
+def test_downloader_mirror_fallback_and_sha256_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"LECT_FAKE_BUNDLE_PAYLOAD_1234567890"
+    good_sha = hashlib.sha256(payload).hexdigest()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/bad_404":
+                self.send_response(404)
+                self.end_headers()
+            elif self.path == "/corrupt":
+                self.send_response(200)
+                self.send_header("Content-Length", "10")
+                self.end_headers()
+                self.wfile.write(b"0123456789")
+            elif self.path == "/good":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setitem(
+            MODEL_SPECS,
+            "default",
+            ModelSpec("default", "fake.lect", good_sha, len(payload)),
+        )
+        base = f"http://127.0.0.1:{port}"
+        # Fails on 404 and corrupt SHA-256, succeeds cleanly on third mirror
+        out = download_model(
+            "default",
+            dest_dir=tmp_path,
+            mirror_urls=[f"{base}/bad_404", f"{base}/corrupt", f"{base}/good"],
+        )
+        assert out == tmp_path / "fake.lect"
+        assert out.read_bytes() == payload
+
+        # Subsequent call hits cache without needing working mirrors
+        cached = download_model("default", dest_dir=tmp_path, mirror_urls=[f"{base}/bad_404"])
+        assert cached == out
+
+        # All mirrors failing raises RuntimeError and leaves no stray .tmp files
+        bad_dir = tmp_path / "fail_case"
+        with pytest.raises(RuntimeError, match="Failed to download"):
+            download_model("default", dest_dir=bad_dir, mirror_urls=[f"{base}/corrupt"])
+        assert not list(bad_dir.glob("*.tmp*"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v2b.lect not built")
+def test_cli_detect_json_info_and_subcommand_disambiguation(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli_main(["--json", "--model", str(BUNDLE_PATH), "ni zai gan ma ne"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["label"] == "zho_Latn"
+    assert data["is_romanized"] is True
+
+    # Multi-word sentence starting with "download" must run detection, not download subcommand
+    rc2 = cli_main(["--json", "--model", str(BUNDLE_PATH), "download", "the", "report", "please"])
+    assert rc2 == 0
+    data2 = json.loads(capsys.readouterr().out)
+    assert data2["label"] == "eng_Latn"
+
+    rc3 = cli_main(["info", "--model", str(BUNDLE_PATH)])
+    assert rc3 == 0
+    out3 = capsys.readouterr().out
+    assert "lect-v2b" in out3 and "122 classes" in out3
