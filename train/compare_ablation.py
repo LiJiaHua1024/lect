@@ -24,11 +24,10 @@ COMPARE_ORDER: list[str] = [
     "openlid_v3",
     "glotlid_v4",
     "py3langid",
-    "lect_v2_stage1_int8",
-    "lect_v2_cascade",
-    "lect_v2b_stage1_int8",
-    "lect_v2b_stage2_cnn",
     "lect_v2b_cascade",
+    "lect_rust_fast",
+    "lect_rust_stage2",
+    "lect_rust_cascade",
 ]
 
 
@@ -58,13 +57,13 @@ def build_ablation_report(split: str, models: list[str], prefix: str = "phase2a"
 
     featured_roc = [
         m
-        for m in ("eldc", "glotlid_v4", "py3langid", "lect_v2_cascade", "lect_v2b_stage2_cnn", "lect_v2b_cascade")
+        for m in ("eldc", "glotlid_v4", "py3langid", "lect_rust_fast", "lect_rust_stage2", "lect_rust_cascade")
         if m in roc_map
     ]
     if len(featured_roc) < 4:
         featured_roc = [
             m
-            for m in ("eldc", "glotlid_v4", "py3langid", "lect_v2_stage1_int8", "lect_v2_stage2_cnn", "lect_v2_cascade")
+            for m in ("eldc", "glotlid_v4", "py3langid", "lect_v2_cascade", "lect_v2b_stage2_cnn", "lect_v2b_cascade")
             if m in roc_map
         ]
     if roc_map:
@@ -80,12 +79,22 @@ def build_ablation_report(split: str, models: list[str], prefix: str = "phase2a"
             "eldc",
             "lingua_high",
             "glotlid_v4",
-            "lect_v2_cascade",
-            "lect_v2b_stage1_int8",
-            "lect_v2b_stage2_cnn",
-            "lect_v2b_cascade",
+            "py3langid",
+            "lect_rust_fast",
+            "lect_rust_cascade",
         )
         featured_len = {m: len_map[m] for m in cand_len if m in len_map}
+        if len(featured_len) < 5:
+            cand_len_fb = (
+                "eldc",
+                "lingua_high",
+                "glotlid_v4",
+                "lect_v2_cascade",
+                "lect_v2b_stage1_int8",
+                "lect_v2b_stage2_cnn",
+                "lect_v2b_cascade",
+            )
+            featured_len = {m: len_map[m] for m in cand_len_fb if m in len_map}
         plot_length_decay(
             featured_len,
             len_chart,

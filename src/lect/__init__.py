@@ -1,3 +1,30 @@
-__all__ = ["__version__"]
+"""lect: Fast, accurate, zero-dependency language identification powered by native Rust."""
+
+from __future__ import annotations
+
+from lect.detector import (
+    Detector,
+    default_detector,
+    detect,
+    detect_batch,
+    detect_top_k,
+    resolve_model_path,
+    supported_labels,
+)
+from lect.types import Candidate, Detection, Mode
 
 __version__ = "0.1.0"
+
+__all__ = [
+    "Candidate",
+    "Detection",
+    "Detector",
+    "Mode",
+    "__version__",
+    "default_detector",
+    "detect",
+    "detect_batch",
+    "detect_top_k",
+    "resolve_model_path",
+    "supported_labels",
+]

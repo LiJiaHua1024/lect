@@ -509,6 +509,77 @@ class LangDetectAdapter(DetectorAdapter):
         )
 
 
+class LectNativeAdapter(DetectorAdapter):
+    """Zero-dependency native Rust `lect` adapter (no PyTorch/NumPy inference overhead)."""
+
+    supports_subset = True
+
+    def __init__(self, name: str, bundle_path: Path, mode: str, display_name: str) -> None:
+        self.name = name
+        self.display_name = display_name
+        self._bundle_path = bundle_path
+        self._mode = mode
+        self._engine: Any = None
+        self._labels: list[str] = []
+        self._label_set: set[str] = set()
+
+    def load(self) -> None:
+        from lect._core import NativeEngine
+
+        self._engine = NativeEngine(self._bundle_path)
+        self._labels = list(self._engine.labels)
+        self._label_set = set(self._labels)
+        self.model_size_mb = round(self._bundle_path.stat().st_size / (1024 * 1024), 2)
+
+    def supported_labels(self) -> set[str]:
+        return self._label_set
+
+    def predict_one(self, sample_id: str, text: str) -> Prediction:
+        lbl, prob, is_rel, _, top_k = self._engine.detect(text, mode=self._mode, top_k=10)
+        return Prediction(
+            sample_id=sample_id,
+            pred=lbl,
+            prob=float(prob),
+            is_reliable=bool(is_rel),
+            top_k=[(x, float(p)) for x, p in top_k],
+            raw_label=lbl,
+        )
+
+    def predict_with_candidates(self, sample_id: str, text: str, candidates: list[str]) -> Prediction:
+        from bench.taxonomy import canonicalize_general, canonicalize_strict
+
+        cand_exact = {canonicalize_strict(c): c for c in candidates}
+        cand_gen = {canonicalize_general(c): c for c in candidates}
+        internal_cands: list[str] = []
+        back_map: dict[str, str] = {}
+        for lbl in self._labels:
+            if lbl in ("zxx_Zxxx", "und_Zyyy"):
+                continue
+            sc = canonicalize_strict(lbl)
+            if sc in cand_exact:
+                internal_cands.append(lbl)
+                back_map[lbl] = cand_exact[sc]
+            else:
+                cg = canonicalize_general(lbl)
+                if cg in cand_gen and not cand_gen[cg].endswith("_Latn"):
+                    internal_cands.append(lbl)
+                    back_map[lbl] = cand_gen[cg]
+        if not internal_cands:
+            return self.predict_one(sample_id, text)
+        lbl, prob, is_rel, _, top_k = self._engine.detect(
+            text, mode=self._mode, top_k=10, candidates=internal_cands
+        )
+        mapped = back_map.get(lbl, lbl)
+        return Prediction(
+            sample_id=sample_id,
+            pred=mapped,
+            prob=float(prob),
+            is_reliable=bool(is_rel),
+            top_k=[(back_map.get(x, x), float(p)) for x, p in top_k],
+            raw_label=mapped,
+        )
+
+
 def build_registry() -> dict[str, DetectorAdapter]:
     adapters: list[DetectorAdapter] = [
         EldcAdapter(),
@@ -521,6 +592,44 @@ def build_registry() -> dict[str, DetectorAdapter]:
         Py3LangidAdapter(),
         LangDetectAdapter(),
     ]
+    repo_root = Path(__file__).resolve().parents[1]
+    bundle_v2b = repo_root / "models" / "lect_v2b.lect"
+    bundle_fast = repo_root / "models" / "lect_v2b_fast.lect"
+    if bundle_fast.exists():
+        adapters.append(
+            LectNativeAdapter(
+                "lect_rust_fast",
+                bundle_fast,
+                "fast",
+                "lect (Rust native fast / Stage-1 INT8, 122 langs)",
+            )
+        )
+    elif bundle_v2b.exists():
+        adapters.append(
+            LectNativeAdapter(
+                "lect_rust_fast",
+                bundle_v2b,
+                "fast",
+                "lect (Rust native fast / Stage-1 INT8, 122 langs)",
+            )
+        )
+    if bundle_v2b.exists():
+        adapters.append(
+            LectNativeAdapter(
+                "lect_rust_stage2",
+                bundle_v2b,
+                "stage2",
+                "lect (Rust native Stage-2 LayerNorm CNN, 122 langs)",
+            )
+        )
+        adapters.append(
+            LectNativeAdapter(
+                "lect_rust_cascade",
+                bundle_v2b,
+                "auto",
+                "lect (Rust native Cascade, 122 langs)",
+            )
+        )
     try:
         from train.eval_adapter import discover_pilot_adapters
     except ImportError:

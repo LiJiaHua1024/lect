@@ -16,6 +16,7 @@ Repository = "https://github.com/LiJiaHua1024/lect"
 
 [dependency-groups]
 dev = [
+    "maturin>=1.7,<2.0",
     "pytest>=8.0",
     "ruff>=0.8",
 ]
@@ -52,8 +53,13 @@ torch = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.12.5,<0.13.0"]
-build-backend = "uv_build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[tool.maturin]
+python-source = "src"
+module-name = "lect._core"
+features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -61,3 +67,6 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
+
+[tool.ruff.lint.isort]
+known-first-party = ["lect", "bench", "train"]
