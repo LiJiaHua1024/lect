@@ -19,8 +19,26 @@ from train.features import BYTE_PAD_ID, D_STRUCT, DEFAULT_NUM_BUCKETS
 from train.script_guard import NUM_CLASSES
 
 
+class _ChannelLayerNorm1d(nn.Module):
+    """Per-timestep Channel LayerNorm: 100% invariant to sequence length & right-padding."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.ln = nn.LayerNorm(channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, C, L]
+        return self.ln(x.transpose(1, 2)).transpose(1, 2)
+
+
+def _make_conv_norm(channels: int, norm_type: str) -> nn.Module:
+    if norm_type == "layernorm":
+        return _ChannelLayerNorm1d(channels)
+    return nn.GroupNorm(8, channels)
+
+
 class _DilatedDwSepBlock(nn.Module):
-    def __init__(self, channels: int, *, kernel_size: int = 5, dilation: int = 2) -> None:
+    def __init__(self, channels: int, *, kernel_size: int = 5, dilation: int = 2, norm_type: str = "groupnorm") -> None:
         super().__init__()
         pad = ((kernel_size - 1) * dilation) // 2
         self.dw_conv = nn.Conv1d(
@@ -32,11 +50,13 @@ class _DilatedDwSepBlock(nn.Module):
             groups=channels,
         )
         self.pw_conv = nn.Conv1d(channels, channels, kernel_size=1)
-        self.norm = nn.GroupNorm(8, channels)
+        self.norm = _make_conv_norm(channels, norm_type)
 
     def forward(self, h: torch.Tensor, mask_f: torch.Tensor) -> torch.Tensor:
-        res = self.pw_conv(F.silu(self.dw_conv(h)))
-        return F.silu(self.norm(h + res)) * mask_f
+        # Mask before AND after conv so padded positions never bleed into valid neighbors
+        h_in = h * mask_f
+        res = self.pw_conv(F.silu(self.dw_conv(h_in)))
+        return F.silu(self.norm(h_in + res)) * mask_f
 
 
 class _MaskedByteEncoder(nn.Module):
@@ -49,27 +69,28 @@ class _MaskedByteEncoder(nn.Module):
         out_dim: int = 256,
         *,
         num_dilated_blocks: int = 1,
+        norm_type: str = "groupnorm",
     ) -> None:
         super().__init__()
+        self.norm_type = norm_type
         self.embed = nn.Embedding(257, embed_dim, padding_idx=BYTE_PAD_ID)
         self.conv3 = nn.Conv1d(embed_dim, branch_channels, kernel_size=3, padding=1)
         self.conv5 = nn.Conv1d(embed_dim, branch_channels, kernel_size=5, padding=2)
         self.conv7 = nn.Conv1d(embed_dim, branch_channels, kernel_size=7, padding=3)
 
         c_total = branch_channels * 3
-        self.norm1 = nn.GroupNorm(8, c_total)
+        self.norm1 = _make_conv_norm(c_total, norm_type)
 
         self.num_dilated_blocks = num_dilated_blocks
         if num_dilated_blocks == 1:
-            # Keep exact Pilot v1 parameter names for backward compatibility
             self.dw_conv = nn.Conv1d(c_total, c_total, kernel_size=5, padding=4, dilation=2, groups=c_total)
             self.pw_conv = nn.Conv1d(c_total, c_total, kernel_size=1)
-            self.norm2 = nn.GroupNorm(8, c_total)
+            self.norm2 = _make_conv_norm(c_total, norm_type)
             self.blocks = nn.ModuleList()
         else:
             dilations = [2, 4, 8][:num_dilated_blocks]
             self.blocks = nn.ModuleList(
-                [_DilatedDwSepBlock(c_total, kernel_size=5, dilation=d) for d in dilations]
+                [_DilatedDwSepBlock(c_total, kernel_size=5, dilation=d, norm_type=norm_type) for d in dilations]
             )
 
         self.attn_score = nn.Conv1d(c_total, 1, kernel_size=1)
@@ -83,7 +104,8 @@ class _MaskedByteEncoder(nn.Module):
         mask = byte_ids != BYTE_PAD_ID
         mask_f = mask.unsqueeze(1).to(dtype=self.embed.weight.dtype)
 
-        x = self.embed(byte_ids).transpose(1, 2)
+        # Explicitly zero out padded embeddings so zero-padding at boundary matches variable-L inference
+        x = self.embed(byte_ids).transpose(1, 2) * mask_f
         h = torch.cat([self.conv3(x), self.conv5(x), self.conv7(x)], dim=1)
         h = F.silu(self.norm1(h)) * mask_f
 
@@ -204,6 +226,7 @@ class ByteCNNNet(nn.Module):
         struct_dim: int = D_STRUCT,
         num_dilated_blocks: int = 2,
         has_noise_head: bool = True,
+        norm_type: str = "layernorm",
         dropout: float = 0.15,
     ) -> None:
         super().__init__()
@@ -215,12 +238,14 @@ class ByteCNNNet(nn.Module):
         self.struct_dim = struct_dim
         self.num_dilated_blocks = num_dilated_blocks
         self.has_noise_head = has_noise_head
+        self.norm_type = norm_type
 
         self.encoder = _MaskedByteEncoder(
             byte_embed_dim,
             branch_channels,
             cnn_out_dim,
             num_dilated_blocks=num_dilated_blocks,
+            norm_type=norm_type,
         )
         self.struct_proj = nn.Sequential(nn.Linear(struct_dim, 64), nn.SiLU())
         self.trunk = nn.Sequential(
@@ -269,6 +294,7 @@ class ByteCNNNet(nn.Module):
             "struct_dim": self.struct_dim,
             "num_dilated_blocks": self.num_dilated_blocks,
             "has_noise_head": self.has_noise_head,
+            "norm_type": self.norm_type,
         }
 
 
@@ -377,6 +403,7 @@ def build_model_from_config(cfg: dict[str, int | float | str | bool]) -> nn.Modu
             struct_dim=struct_dim,
             num_dilated_blocks=int(cfg.get("num_dilated_blocks", 1)),
             has_noise_head=bool(cfg.get("has_noise_head", False)),
+            norm_type=str(cfg.get("norm_type", "groupnorm")),
         )
     if arch == "hybrid":
         return HybridNet(

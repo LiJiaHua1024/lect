@@ -28,14 +28,24 @@ from train.train_ablation import export_hashlinear_int8
 def test_struct_features_and_purity() -> None:
     f = extract_struct_features("Hello world! 123 def foo(x): return x")
     assert f.shape == (D_STRUCT,)
-    assert D_STRUCT == 48
+    assert D_STRUCT == 50
     assert np.all(np.isfinite(f))
+    # Verify new Phase 2B bare domain / email / plate features
+    assert extract_struct_features("suministros.finanzas.es")[48] == 1.0
+    assert extract_struct_features("kevin71@hotmail.com")[48] == 1.0
+    assert extract_struct_features("4YR 531")[49] == 1.0
+    assert extract_struct_features("03-04-2004")[49] == 1.0
+    assert extract_struct_features("Hello world how are you")[48] == 0.0
+    assert extract_struct_features("Hello world how are you")[49] == 0.0
     assert canonicalize_strict("zsm_Latn") == "msa_Latn"
     assert canonicalize_strict("ind_Latn") != canonicalize_strict("zsm_Latn")
     assert not passes_native_purity("Posting in language:\nFFFFFFFFFFFFFFFFFFFF", "yue_Hant", strict_web=True)
     assert passes_native_purity("你今日食咗飯未呀？我哋去飲茶好唔好？", "yue_Hant", strict_web=True)
     assert passes_native_purity("今天天气很好，我们去公园散步吧。", "zho_Hans", strict_web=True)
     assert not passes_native_purity("今天天气很好，我们去公园散步吧。", "zho_Hant", strict_web=True)
+    # Persian purity guard rejects legacy Arabic ي/ك/ة without Persian ی/ک/پ/چ/گ/ژ
+    assert not passes_native_purity("كيف حالك اليوم في المدرسة", "fas_Arab", strict_web=False)
+    assert passes_native_purity("سلام چطوری امروز هوا خیلی خوب است", "fas_Arab", strict_web=False)
 
 
 def test_hash_features_antspeak_and_bounds() -> None:
@@ -91,8 +101,9 @@ def test_augment_generators() -> None:
     assert " " in apply_antspeak("hello", rng)
     cs = mix_code_switch("aaj mera office mein meeting hai", "I will call you later bro", rng)
     assert len(cs.split()) >= 4
-    for _ in range(30):
-        assert len(generate_zxx_sample(rng)) >= 3
+    word_pool = ["finanzas", "suministros", "dostal", "mercado", "familia", "bonjour"]
+    for _ in range(50):
+        assert len(generate_zxx_sample(rng, word_pool=word_pool)) >= 3
         assert len(generate_und_sample(rng)) >= 1
 
 
@@ -114,11 +125,19 @@ def test_models_forward_dual_head_and_int8_parity(tmp_path: Path) -> None:
         hidden_dim=64,
         num_dilated_blocks=2,
         has_noise_head=True,
+        norm_type="layernorm",
     ).eval()
     with torch.no_grad():
         logits, n_logit = cnn_v2.forward_with_aux(h_t, off_t, b_t, st_t)
+        # Strict length-invariance check: unpadded L=17 must match padded L=192
+        raw_b = text.encode("utf-8")
+        b_short = torch.tensor(list(raw_b), dtype=torch.long).unsqueeze(0)
+        logits_short, n_logit_short = cnn_v2.forward_with_aux(h_t, off_t, b_short, st_t)
     assert logits.shape == (1, NUM_CLASSES)
     assert n_logit is not None and n_logit.shape == (1,)
+    assert n_logit_short is not None
+    assert torch.allclose(logits, logits_short, atol=1e-4), f"Max diff: {(logits - logits_short).abs().max().item()}"
+    assert torch.allclose(n_logit, n_logit_short, atol=1e-4)
 
     for model in (
         HashLinearNet(num_buckets=2048, embed_dim=32, hidden_dim=64, use_pad_bucket=True),

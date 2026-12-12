@@ -205,18 +205,106 @@ _COMMENTS_MULTI = (
 _EMOJIS = "😀😂🔥🚀✅❌⚠️💡🎉✨👍❤️🤖📦🔧🐛📊🔍🌐💻🎯⭐🔥💯🙌"
 
 
-def generate_zxx_sample(rng: random.Random) -> str:
-    """Procedurally generate diverse non-linguistic / code / structured noise / gibberish samples."""
+_TLDS = (
+    "com", "org", "net", "io", "dev", "app", "gov", "edu", "info", "biz",
+    "es", "de", "fr", "it", "cz", "pl", "nl", "uk", "ru", "cn", "jp", "kr",
+    "br", "mx", "ar", "ch", "at", "be", "se", "no", "fi", "dk", "pt", "tr",
+    "co.uk", "com.br", "co.jp", "sh.cn", "net.cn", "com.cn", "org.uk",
+)
+_MAIL_PROVIDERS = (
+    "gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "icloud.com",
+    "seznam.cz", "post.cz", "web.de", "gmx.de", "orange.fr", "free.fr",
+    "libero.it", "mail.ru", "yandex.ru", "qq.com", "163.com", "naver.com",
+    "wp.pl", "o2.pl", "uol.com.br", "proton.me", "live.com",
+)
+
+
+def generate_zxx_sample(rng: random.Random, word_pool: list[str] | None = None) -> str:
+    """Procedurally generate diverse non-linguistic / code / structured noise / domain / email / plate samples."""
     kind = rng.choices(
         [
             "code_py", "code_js_rs", "sql_cli", "json_yaml", "url_path",
             "log_trace", "numbers_id", "symbols_mash", "gibberish", "sku_regex_latex",
+            "bare_domain", "bare_email", "plate_date_code",
         ],
-        weights=[0.13, 0.13, 0.09, 0.09, 0.09, 0.09, 0.08, 0.07, 0.14, 0.09],
+        weights=[0.10, 0.10, 0.08, 0.07, 0.07, 0.07, 0.06, 0.05, 0.10, 0.06, 0.09, 0.08, 0.07],
     )[0]
     v1, v2, v3 = rng.sample(_VARS, 3)
     fn = rng.choice(_FUNCS)
     n1, n2 = rng.randint(1, 512), rng.randint(1, 9999)
+
+    def _pick_latin_word() -> str:
+        if word_pool:
+            for _ in range(5):
+                w = rng.choice(word_pool)
+                w_clean = re.sub(r"[^a-zA-Z]", "", w).lower()
+                if 3 <= len(w_clean) <= 14:
+                    return w_clean
+        return rng.choice(_VARS + _FUNCS)
+
+    if kind == "bare_domain":
+        w1 = _pick_latin_word()
+        w2 = _pick_latin_word()
+        tld = rng.choice(_TLDS)
+        sub = rng.random()
+        if sub < 0.35:
+            return f"{w1}.{tld}"
+        if sub < 0.70:
+            return f"{w1}.{w2}.{tld}"
+        if sub < 0.85:
+            return f"www.{w1}-{w2}.{tld}"
+        return f"http://{w1}.{tld}/" if rng.random() < 0.5 else f"{w1}{w2}.{tld}"
+
+    if kind == "bare_email":
+        w1 = _pick_latin_word()
+        w2 = _pick_latin_word()
+        prov = rng.choice(_MAIL_PROVIDERS) if rng.random() < 0.75 else f"{_pick_latin_word()}.{rng.choice(_TLDS)}"
+        sub = rng.random()
+        if sub < 0.35:
+            return f"{w1}{rng.randint(1, 99)}@{prov}"
+        if sub < 0.70:
+            sep = rng.choice((".", "_", "", "-"))
+            return f"{w1}{sep}{w2}@{prov}"
+        return f"{w1[0]}{w2}{rng.choice(('', str(rng.randint(1, 99))))}@{prov}"
+
+    if kind == "plate_date_code":
+        sub = rng.random()
+        if sub < 0.35:
+            # License plate / short alnum ID: e.g. `4YR 531`, `ZKU 6535`, `7521 YNY`, `AB-123-CD`
+            l2 = "".join(rng.choices(string.ascii_uppercase, k=rng.randint(2, 3)))
+            d3 = "".join(rng.choices(string.digits, k=rng.randint(3, 4)))
+            p_mode = rng.random()
+            if p_mode < 0.35:
+                return f"{l2} {d3}"
+            if p_mode < 0.65:
+                return f"{d3} {l2}"
+            if p_mode < 0.85:
+                return f"{rng.randint(1, 9)}{l2[:2]} {d3[:3]}"
+            return f"{l2[:2]}-{d3[:3]}-{''.join(rng.choices(string.ascii_uppercase, k=2))}"
+        if sub < 0.65:
+            # Bare date / time / phone / dimension
+            sep = rng.choice(("-", "/", "."))
+            d, mo, yr = rng.randint(1, 28), rng.randint(1, 12), rng.randint(1985, 2029)
+            return rng.choice(
+                [
+                    f"{d:02d}{sep}{mo:02d}{sep}{yr}",
+                    f"{yr}{sep}{mo:02d}{sep}{d:02d}",
+                    f"+{rng.randint(1, 99)}{rng.randint(100000000, 999999999)}",
+                    f"{rng.choice((640, 1280, 1920, 2560, 3840))}x{rng.choice((480, 720, 1080, 1440, 2160))}",
+                    f"{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:{rng.randint(0, 59):02d}",
+                ]
+            )
+        # Social handle / hex color / CLI one-liner
+        h6 = hashlib.md5(f"c-{n1}-{n2}".encode()).hexdigest()[:6]
+        return rng.choice(
+            [
+                f"#{h6.upper()}",
+                f"@{_pick_latin_word()}_{n1}",
+                f"git rebase -i HEAD~{n1 % 8 + 1} && cargo test --release",
+                f"npm run build -- --mode={v1} --port={n2 % 9000 + 1000}",
+                f"kubectl get pods -n {v1}-{n1 % 9} -o wide",
+            ]
+        )
 
     if kind == "code_py":
         cmt = (rng.choice(_COMMENTS_MULTI) + "\n") if rng.random() < 0.35 else ""

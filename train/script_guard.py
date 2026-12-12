@@ -1,4 +1,4 @@
-"""Unicode script purity guards and 40-dim dense structural/script feature extractor.
+"""Unicode script purity guards and 50-dim dense structural/script feature extractor.
 
 Shared between data cleaning (filtering mislabeled web crawl lines) and model
 inference (fast O(N) script & structural feature branch) so train and inference
@@ -49,7 +49,7 @@ SCRIPT_NAMES: tuple[str, ...] = (
     "Orya",        # 26
 )
 NUM_SCRIPTS: int = len(SCRIPT_NAMES)
-D_STRUCT: int = NUM_SCRIPTS + 21  # 48 dense features (27 scripts + 21 structural/noise cues)
+D_STRUCT: int = NUM_SCRIPTS + 23  # 50 dense features (27 scripts + 23 structural/noise cues)
 
 SCRIPT_TAG_TO_IDX: dict[str, int] = {
     "Cyrl": 6,
@@ -254,7 +254,7 @@ _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
 def extract_struct_features(text: str) -> np.ndarray:
-    """Compute 48-dim float32 script + structural + noise/gibberish feature vector in one O(N) pass."""
+    """Compute 50-dim float32 script + structural + noise/gibberish feature vector in one O(N) pass."""
     feats = np.zeros(D_STRUCT, dtype=np.float32)
     n = len(text)
     if n == 0:
@@ -400,7 +400,7 @@ def extract_struct_features(text: str) -> np.ndarray:
     feats[38] = min(math.log1p(n_tok) / 5.0, 2.0)
     feats[39] = min(avg_tl, 20.0) / 20.0
 
-    # Extra 8 noise / gibberish / OOD features (indices 40..47)
+    # Extra 10 noise / gibberish / domain / code features (indices 40..49)
     latn_total = script_counts[0] + script_counts[1]
     feats[40] = (latin_vowels / latn_total) if latn_total > 0 else 0.0
     feats[41] = len(char_freq) * inv_m
@@ -410,6 +410,42 @@ def extract_struct_features(text: str) -> np.ndarray:
     feats[45] = (punct_only_tok / n_tok) if n_tok > 0 else 0.0
     feats[46] = (sym_in_word_tok / n_tok) if n_tok > 0 else 0.0
     feats[47] = hex_chars * inv_m
+
+    # [48] Bare domain / email / identifier without spaces (e.g. `foo.bar.es`, `user@mail.cz`, `http://...`)
+    bare_dom_email = 0.0
+    if n_tok == 1 and m >= 4:
+        tok0 = tokens[0]
+        if "@" in tok0 and "." in tok0.split("@", 1)[-1]:
+            bare_dom_email = 1.0
+        elif "." in tok0 and not tok0.endswith(".") and not tok0.startswith("."):
+            parts = tok0.split(".")
+            tld = parts[-1].rstrip("/?#,;:")
+            if len(parts) >= 2 and 2 <= len(tld) <= 6 and tld.isascii() and tld.isalpha() and len(parts[0]) >= 2:
+                bare_dom_email = 1.0
+        elif "://" in tok0 or tok0.startswith(("/", "\\", "C:\\", "c:\\")):
+            bare_dom_email = 1.0
+    elif n_tok > 1:
+        dom_hits = sum(
+            1
+            for t in tokens
+            if ("@" in t and "." in t) or "://" in t or (t.count(".") >= 2 and len(t) >= 8)
+        )
+        bare_dom_email = dom_hits / n_tok
+    feats[48] = bare_dom_email
+
+    # [49] Short alphanumeric code / license plate / date pattern (e.g. `4YR 531`, `ADH 882`, `03-04-2004`)
+    short_code = 0.0
+    if m <= 24:
+        if digits >= 2 and latn_total == 0 and (code_p + prose_p) >= 1:
+            short_code = 1.0  # pure date/phone/version/IP fragment
+        elif (
+            digits >= 2
+            and latn_total >= 1
+            and n_tok <= 3
+            and ((upper / max(1, cased)) >= 0.70 or (digits / max(1, digits + latn_total)) >= 0.35)
+        ):
+            short_code = 1.0
+    feats[49] = short_code
     return feats
 
 
@@ -518,6 +554,14 @@ def passes_native_purity(text: str, label: str, *, strict_web: bool = False) -> 
 
     idx = SCRIPT_TAG_TO_IDX.get(script)
     if idx is not None:
-        return (counts[idx] / total_letters) >= 0.70
+        if (counts[idx] / total_letters) < 0.70:
+            return False
+        # Prevent legacy Arabic-encoded (ي/ك/ة) lines from contaminating Persian (ی/ک) web/OPUS data
+        if label == "fas_Arab":
+            has_ar_only = ("ي" in s) or ("ك" in s) or ("ة" in s)
+            has_fa_only = ("ی" in s) or ("ک" in s) or ("پ" in s) or ("چ" in s) or ("گ" in s) or ("ژ" in s)
+            if has_ar_only and not has_fa_only:
+                return False
+        return True
 
     return True

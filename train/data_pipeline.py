@@ -64,10 +64,14 @@ FINEWEB2_ALIAS: dict[str, str] = {
     **HPLT2_ALIAS,
     "est_Latn": "ekk_Latn",
     "ara_Arab": "arb_Arab",
+    "fas_Arab": "fas_Arab",
     "zho_Hans": "cmn_Hani",
     "zho_Hant": "cmn_Hani",
     "yue_Hant": "yue_Hani",
 }
+
+# FineWeb-2 Dialectal Arabic varieties merged into ara_Arab (~30% colloquial coverage)
+DIALECTAL_ARABIC_CODES: tuple[str, ...] = ("arz_Arab", "apc_Arab", "ary_Arab", "ars_Arab")
 
 # Map native label -> (opus-100 config, side key inside `translation` struct)
 # NOTE: ind_Latn and msa_Latn intentionally omitted from opus-100 because subtitle
@@ -383,6 +387,17 @@ def fetch_native_language(
                 seen_keys.add(k)
                 rows.append({"text": s, "src": "opus100"})
 
+    # 1B. Dialectal Arabic supplement from FineWeb-2 (Egyptian/Levantine/Darija/Gulf -> colloquial Arabic & Arabizi)
+    if label == "ara_Arab":
+        per_dial = max(2500, int(target * 0.30) // len(DIALECTAL_ARABIC_CODES))
+        for dcode in DIALECTAL_ARABIC_CODES:
+            d_url = f"https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/resolve/main/data/{dcode}/train/000_00000.parquet"
+            d_lines = _stream_web_parquet(
+                d_url, "ara_Arab", per_dial, score_col="language_score", min_score=0.82, seen=seen_keys
+            )
+            for s in d_lines:
+                rows.append({"text": s, "src": f"fineweb2_{dcode}"})
+
     # 2. Clean web prose from HPLT2 (multi-shard capable)
     min_sc = 0.92 if label in ("ind_Latn", "msa_Latn", "yue_Hant", "zho_Hant") else (
         0.90 if label in ("bos_Latn", "hrv_Latn", "nno_Latn", "nob_Latn") else 0.85
@@ -440,14 +455,17 @@ def build_corpus(
     base_target: int = 32000,
     priority_target: int = 52000,
     romanized_target: int = 28000,
-    zxx_target: int = 160000,
+    zxx_target: int = 200000,
     und_target: int = 36000,
     dev_ratio: float = 0.025,
     workers: int = 10,
     seed: int = 20261212,
     force_refresh: bool = False,
+    refresh_labels: set[str] | None = None,
+    hard_mined_path: Path | None = None,
 ) -> None:
     t0 = time.perf_counter()
+    refresh_set = refresh_labels or set()
     print(
         f"[1/4] Streaming source-disjoint corpora for {len(V1_CORE_NATIVE_LABELS)} native languages "
         f"(base={base_target:,}, priority={priority_target:,}, workers={workers})...",
@@ -467,7 +485,7 @@ def build_corpus(
                 cache_dir=cache_dir,
                 base_target=base_target,
                 priority_target=priority_target,
-                force_refresh=force_refresh,
+                force_refresh=force_refresh or (lbl in refresh_set),
             ): lbl
             for lbl in V1_CORE_NATIVE_LABELS
         }
@@ -538,15 +556,26 @@ def build_corpus(
 
         # Step 4A: Generate romanized samples first so we also have a clean romanized token pool
         # for T6 hard-negative loanword injection into English/European matrix sentences!
-        rom_n = max(350, int(romanized_target * scale)) if is_dev else romanized_target
+        rom_n_base = max(350, int(romanized_target * scale)) if is_dev else romanized_target
         rom_samples_by_lang: dict[str, list[str]] = {}
         for rom_lbl in V1_CORE_ROMANIZED_LABELS:
+            if not is_dev:
+                if rom_lbl == "rus_Latn":
+                    rom_n = int(rom_n_base * 1.35)
+                elif rom_lbl == "ara_Latn":
+                    rom_n = int(rom_n_base * 1.25)
+                elif rom_lbl in ("mkd_Latn", "bul_Latn"):
+                    rom_n = int(rom_n_base * 0.85)
+                else:
+                    rom_n = rom_n_base
+            else:
+                rom_n = rom_n_base
             src_lbl = ROMANIZE_SOURCE_MAP[rom_lbl]
             src_rows = pool.get(src_lbl, [])
             if not src_rows:
                 continue
-            spoken_rows = [r for r in src_rows if r["src"] == "opus100"]
-            web_rows = [r for r in src_rows if r["src"] != "opus100"]
+            spoken_rows = [r for r in src_rows if r["src"] == "opus100" or r["src"].startswith("fineweb2_a")]
+            web_rows = [r for r in src_rows if r["src"] != "opus100" and not r["src"].startswith("fineweb2_a")]
             added = 0
             attempts = 0
             max_attempts = rom_n * 3
@@ -592,7 +621,7 @@ def build_corpus(
             if not rows:
                 continue
             ortho_prob = 0.15 if lbl in DIACRITIC_HEAVY_LATN else 0.07
-            loan_prob = 0.14 if lbl == "eng_Latn" else (0.07 if lbl in ("fra_Latn", "deu_Latn", "spa_Latn", "ita_Latn", "nld_Latn", "por_Latn") else 0.03)
+            loan_prob = 0.18 if lbl == "eng_Latn" else (0.08 if lbl in ("fra_Latn", "deu_Latn", "spa_Latn", "ita_Latn", "nld_Latn", "por_Latn") else 0.03)
             for r in rows:
                 txt = r["text"]
                 src = r["src"]
@@ -614,9 +643,12 @@ def build_corpus(
                         _maybe_add(aug, lbl, src, "ortho_aug")
 
                 # Loanword / foreign / romanized-loanword injection for T6 matrix robustness
-                if len(txt) >= 14 and rng.random() < loan_prob:
+                if len(txt) >= 12 and rng.random() < loan_prob:
                     use_pool = rom_loan_pool if (lbl in ("eng_Latn", "fra_Latn", "deu_Latn", "spa_Latn") and rom_loan_pool and rng.random() < 0.65) else foreign_pool
-                    base_mat = random_short_crop(txt, rng, min_chars=14, max_chars=48) if (len(txt) > 55 and rng.random() < 0.45) else txt
+                    if len(txt) > 40 and rng.random() < 0.60:
+                        base_mat = random_short_crop(txt, rng, min_chars=12, max_chars=36)
+                    else:
+                        base_mat = txt
                     mixed = inject_loanword_mix(base_mat, use_pool, rng)
                     if mixed != base_mat:
                         _maybe_add(mixed, lbl, src, "loanword_mix")
@@ -644,10 +676,22 @@ def build_corpus(
                     cs = mix_code_switch(e_txt, s_txt, rng)
                     _maybe_add(cs, "eng_Latn", "synth_cs_engspa", "loanword_mix")
 
-        # Step 4D: Special classes zxx_Zxxx (code/logs/URLs/gibberish/SKU/regex/LaTeX) & und_Zyyy
+        # Step 4D: Special classes zxx_Zxxx (code/logs/URLs/bare domains/emails/plates/gibberish) & und_Zyyy
+        zxx_word_pool: list[str] = []
+        for wlbl in ("eng_Latn", "spa_Latn", "deu_Latn", "fra_Latn", "ces_Latn", "ita_Latn", "pol_Latn", "nld_Latn"):
+            for r in pool.get(wlbl, [])[:400]:
+                for tok in r["text"].split()[:6]:
+                    if 3 <= len(tok) <= 14 and tok.isascii() and tok.isalpha():
+                        zxx_word_pool.append(tok.lower())
+        for rlbl in ("zho_Latn", "jpn_Latn"):
+            for s_rom in rom_samples_by_lang.get(rlbl, [])[:300]:
+                for tok in s_rom.split()[:4]:
+                    if 3 <= len(tok) <= 14 and tok.isascii() and tok.isalpha():
+                        zxx_word_pool.append(tok.lower())
+
         zxx_n = max(2500, int(zxx_target * scale)) if is_dev else zxx_target
         for _ in range(zxx_n):
-            _maybe_add(generate_zxx_sample(rng), "zxx_Zxxx", "procedural_zxx", "zxx")
+            _maybe_add(generate_zxx_sample(rng, word_pool=zxx_word_pool), "zxx_Zxxx", "procedural_zxx", "zxx")
 
         und_n = max(600, int(und_target * scale)) if is_dev else und_target
         for _ in range(und_n):
@@ -659,8 +703,37 @@ def build_corpus(
     train_records = _build_split(train_pool, is_dev=False)
     dev_records = _build_split(dev_pool, is_dev=True)
 
-    # Final leak guard: verify 0 normalized overlap >= 12 chars between train and dev
-    dev_norms = {normalize_text(r["text"]) for r in dev_records if len(normalize_text(r["text"])) >= 12}
+    hard_mined_added = 0
+    if hard_mined_path is not None and hard_mined_path.exists():
+        print(f"  Merging Goldilocks hard-mined examples from {hard_mined_path} into train split ONLY...", flush=True)
+        dctx = zstd.ZstdDecompressor()
+        with hard_mined_path.open("rb") as fh, dctx.stream_reader(fh) as reader:
+            for line in io.TextIOWrapper(reader, encoding="utf-8"):
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                txt = str(rec.get("text", "")).strip()
+                lbl = str(rec.get("label", ""))
+                if not txt or lbl not in LABEL_TO_ID:
+                    continue
+                if decontam.is_contaminated(txt):
+                    decontam_dropped_gen += 1
+                    continue
+                train_records.append(
+                    {
+                        "text": txt,
+                        "label": lbl,
+                        "y": LABEL_TO_ID[lbl],
+                        "src": str(rec.get("src", "hard_mined")),
+                        "kind": str(rec.get("kind", "short_crop")),
+                    }
+                )
+                hard_mined_added += 1
+        rng.shuffle(train_records)
+        print(f"  Merged {hard_mined_added:,} verified Goldilocks hard examples into train split.", flush=True)
+
+    # Final leak guard: verify 0 normalized overlap >= 10 chars between train (incl. hard-mined) and dev
+    dev_norms = {normalize_text(r["text"]) for r in dev_records if len(normalize_text(r["text"])) >= 10}
     before_train = len(train_records)
     train_records = [r for r in train_records if normalize_text(r["text"]) not in dev_norms]
     cross_dropped = before_train - len(train_records)
@@ -682,6 +755,7 @@ def build_corpus(
         "dev": dev_stats,
         "decontam_dropped_raw": decontam_dropped_raw,
         "decontam_dropped_generated": decontam_dropped_gen,
+        "hard_mined_added": hard_mined_added,
         "train_dev_cross_dropped": cross_dropped,
         "train_by_kind": dict(sorted(kind_counts_train.items())),
         "min_class_train": min(label_counts_train.items(), key=lambda x: x[1]),
@@ -701,8 +775,8 @@ def build_corpus(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build source-disjoint decontaminated lect corpus.")
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v2")
-    parser.add_argument("--preset", choices=["pilot", "scale_v2"], default="scale_v2")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v2b")
+    parser.add_argument("--preset", choices=["pilot", "scale_v2", "scale_v2b"], default="scale_v2b")
     parser.add_argument("--base-target", type=int, default=None)
     parser.add_argument("--priority-target", type=int, default=None)
     parser.add_argument("--romanized-target", type=int, default=None)
@@ -710,13 +784,17 @@ def main() -> None:
     parser.add_argument("--und-target", type=int, default=None)
     parser.add_argument("--workers", type=int, default=10)
     parser.add_argument("--force-refresh", action="store_true")
+    parser.add_argument("--refresh-labels", nargs="*", default=[])
+    parser.add_argument("--hard-mined", type=Path, default=None)
     args = parser.parse_args()
 
-    defaults = (
-        {"base_target": 12000, "priority_target": 18000, "romanized_target": 18000, "zxx_target": 36000, "und_target": 10000}
-        if args.preset == "pilot"
-        else {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 160000, "und_target": 36000}
-    )
+    if args.preset == "pilot":
+        defaults = {"base_target": 12000, "priority_target": 18000, "romanized_target": 18000, "zxx_target": 36000, "und_target": 10000}
+    elif args.preset == "scale_v2":
+        defaults = {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 160000, "und_target": 36000}
+    else:
+        defaults = {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 200000, "und_target": 36000}
+
     build_corpus(
         args.out,
         base_target=args.base_target or defaults["base_target"],
@@ -726,6 +804,8 @@ def main() -> None:
         und_target=args.und_target or defaults["und_target"],
         workers=args.workers,
         force_refresh=args.force_refresh,
+        refresh_labels=set(args.refresh_labels),
+        hard_mined_path=args.hard_mined,
     )
 
 

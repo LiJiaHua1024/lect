@@ -13,6 +13,7 @@ from bench.baselines import DetectorAdapter
 from bench.metrics import Prediction
 from bench.taxonomy import canonicalize_general, canonicalize_strict
 from train.features import (
+    BYTE_PAD_ID,
     extract_byte_ids,
     extract_hash_ids,
     extract_struct_features,
@@ -20,6 +21,7 @@ from train.features import (
 
 PILOT_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "pilot_v1"
 V2_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "scale_v2"
+V2B_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "scale_v2b"
 
 
 def _softmax_np(logits: np.ndarray) -> np.ndarray:
@@ -222,6 +224,8 @@ class LectTorchAdapter(DetectorAdapter):
         self._arch: str = ""
         self._num_buckets: int = 262_144
         self._struct_dim: int = 40
+        self._norm_type: str = "groupnorm"
+        self._max_bytes: int = 192
         self._has_aux: bool = False
 
     def load(self) -> None:
@@ -235,6 +239,7 @@ class LectTorchAdapter(DetectorAdapter):
         self._arch = str(cfg["arch"])
         self._num_buckets = int(cfg.get("num_buckets", 262_144))
         self._struct_dim = int(cfg.get("struct_dim", 40))
+        self._norm_type = str(cfg.get("norm_type", "groupnorm"))
         self._max_bytes = int(cfg.get("max_bytes", 192 if self._struct_dim >= 48 else 256))
         model = build_model_from_config(cfg)
         model.load_state_dict(payload["state_dict"])
@@ -262,8 +267,22 @@ class LectTorchAdapter(DetectorAdapter):
                 off_t = torch.empty(0, dtype=torch.long)
 
             if self._arch in ("byte_cnn", "hybrid"):
-                # Match training GroupNorm sequence length exactly (padded to max_bytes)
-                b_t = torch.from_numpy(extract_byte_ids(text, max_bytes=self._max_bytes).astype(np.int64)).unsqueeze(0)
+                if self._norm_type == "layernorm":
+                    # Length-invariant Channel LayerNorm: run at true input byte length (3-6x faster on short text!)
+                    raw = text.encode("utf-8", errors="ignore")
+                    n = len(raw)
+                    if n == 0:
+                        b_t = torch.full((1, 8), BYTE_PAD_ID, dtype=torch.long)
+                    elif n <= self._max_bytes:
+                        pad_to = max(8, n)
+                        arr = np.full(pad_to, BYTE_PAD_ID, dtype=np.int64)
+                        arr[:n] = np.frombuffer(raw, dtype=np.uint8)
+                        b_t = torch.from_numpy(arr).unsqueeze(0)
+                    else:
+                        b_t = torch.from_numpy(extract_byte_ids(text, max_bytes=self._max_bytes).astype(np.int64)).unsqueeze(0)
+                else:
+                    # Legacy GroupNorm checkpoints require fixed training length padding
+                    b_t = torch.from_numpy(extract_byte_ids(text, max_bytes=self._max_bytes).astype(np.int64)).unsqueeze(0)
             else:
                 b_t = torch.empty(0, dtype=torch.long)
 
@@ -316,7 +335,8 @@ def _looks_like_clean_prose(st: np.ndarray) -> bool:
         # Consonant-mash or vowel-starved Latin gibberish / acronyms / SKUs
         if latn_ratio >= 0.50 and (latn_vowel < 0.16 or latn_vowel > 0.72):
             return False
-    return True
+    # Bare domain / bare email / license plate / short alnum code ALWAYS goes to Stage-2
+    return not (len(st) >= 50 and (float(st[48]) > 0.25 or float(st[49]) > 0.25))
 
 
 class LectCascadeAdapter(DetectorAdapter):
@@ -447,6 +467,25 @@ def discover_pilot_adapters() -> list[DetectorAdapter]:
                 display_name="lect_v2_cascade (Stage1 INT8 -> Stage2 DualHead CNN, 122 langs)",
                 default_s1_weight=0.65,
                 default_noise_alpha=0.55,
+            )
+        )
+    # Phase 2B Scale v2b checkpoints (Active Learning + LayerNorm Dual-Head CNN, 122 classes)
+    s1_v2b = V2B_CKPT_DIR / "v2b_stage1_hash_int8.npz"
+    s2_v2b = V2B_CKPT_DIR / "v2b_stage2_cnn.pt"
+    if s1_v2b.exists():
+        out.append(LectHashInt8Adapter("lect_v2b_stage1_int8", s1_v2b))
+    if s2_v2b.exists():
+        out.append(LectTorchAdapter("lect_v2b_stage2_cnn", s2_v2b, "lect_v2b_stage2_cnn (ByteCNN v2B LayerNorm DualHead, 122 langs)", noise_alpha=0.50))
+    if s1_v2b.exists() and s2_v2b.exists():
+        out.append(
+            LectCascadeAdapter(
+                "lect_v2b_cascade",
+                s1_v2b,
+                s2_v2b,
+                config_json=V2B_CKPT_DIR / "cascade_v2b_config.json",
+                display_name="lect_v2b_cascade (Stage1 INT8 -> Stage2 LayerNorm CNN, 122 langs)",
+                default_s1_weight=0.62,
+                default_noise_alpha=0.50,
             )
         )
     return out

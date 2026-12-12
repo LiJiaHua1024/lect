@@ -294,6 +294,7 @@ def train_experiment(args: argparse.Namespace) -> None:
             struct_dim=struct_dim,
             num_dilated_blocks=args.dilated_blocks,
             has_noise_head=args.noise_head,
+            norm_type=args.norm_type,
             dropout=args.dropout,
         )
     elif args.arch == "hybrid":
@@ -478,6 +479,7 @@ def main() -> None:
     parser.add_argument("--branch-channels", type=int, default=128)
     parser.add_argument("--cnn-out-dim", type=int, default=320)
     parser.add_argument("--dilated-blocks", type=int, default=2)
+    parser.add_argument("--norm-type", choices=["layernorm", "groupnorm"], default="layernorm")
     parser.add_argument("--noise-head", action="store_true", default=True)
     parser.add_argument("--no-noise-head", dest="noise_head", action="store_false")
     parser.add_argument("--noise-loss-weight", type=float, default=0.35)

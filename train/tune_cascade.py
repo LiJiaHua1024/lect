@@ -113,6 +113,8 @@ def main() -> None:
             & (st_arr[:, 46] < 0.25)
             & ~((latn_r >= 0.50) & ((st_arr[:, 40] < 0.16) | (st_arr[:, 40] > 0.72)))
         )
+    if st_arr.shape[1] >= 50:
+        clean_prose = clean_prose & (st_arr[:, 48] <= 0.25) & (st_arr[:, 49] <= 0.25)
 
     # Tune noise_alpha on Dev noise recall @ 1% clean FPR
     best_noise_alpha = 0.50
