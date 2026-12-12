@@ -49,7 +49,7 @@ SCRIPT_NAMES: tuple[str, ...] = (
     "Orya",        # 26
 )
 NUM_SCRIPTS: int = len(SCRIPT_NAMES)
-D_STRUCT: int = NUM_SCRIPTS + 13  # 40
+D_STRUCT: int = NUM_SCRIPTS + 21  # 48 dense features (27 scripts + 21 structural/noise cues)
 
 SCRIPT_TAG_TO_IDX: dict[str, int] = {
     "Cyrl": 6,
@@ -249,8 +249,12 @@ def _classify_cp(cp: int) -> int:
     return -1
 
 
+_LATIN_VOWELS = frozenset("aeiouyAEIOUY")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
 def extract_struct_features(text: str) -> np.ndarray:
-    """Compute 40-dim float32 script + structural feature vector in a single O(N) pass."""
+    """Compute 48-dim float32 script + structural + noise/gibberish feature vector in one O(N) pass."""
     feats = np.zeros(D_STRUCT, dtype=np.float32)
     n = len(text)
     if n == 0:
@@ -268,14 +272,21 @@ def extract_struct_features(text: str) -> np.ndarray:
     other_sym = 0
     upper = 0
     cased = 0
+    latin_vowels = 0
+    hex_chars = 0
+    script_transitions = 0
+    prev_script = -2
 
     prev_ch = ""
     cur_run = 0
     max_run = 0
     char_freq: dict[str, int] = {}
+    bigram_set: set[str] = set()
 
-    for ch in s:
+    for idx_ch, ch in enumerate(s):
         char_freq[ch] = char_freq.get(ch, 0) + 1
+        if idx_ch > 0:
+            bigram_set.add(prev_ch + ch)
         if ch == prev_ch:
             cur_run += 1
             max_run = max(max_run, cur_run)
@@ -284,6 +295,9 @@ def extract_struct_features(text: str) -> np.ndarray:
             cur_run = 1
             if max_run == 0:
                 max_run = 1
+
+        if ch in _HEX_CHARS:
+            hex_chars += 1
 
         cp = ord(ch)
         if cp <= 32:
@@ -298,6 +312,11 @@ def extract_struct_features(text: str) -> np.ndarray:
         sc = _classify_cp(cp)
         if sc >= 0:
             script_counts[sc] += 1
+            if prev_script >= 0 and sc != prev_script and not (sc <= 1 and prev_script <= 1):
+                script_transitions += 1
+            prev_script = sc
+            if sc == 0 and ch in _LATIN_VOWELS:
+                latin_vowels += 1
             if sc <= 1 or sc == 6 or sc == 13:
                 if ch.isupper():
                     upper += 1
@@ -318,7 +337,7 @@ def extract_struct_features(text: str) -> np.ndarray:
         if script_counts[i]:
             feats[i] = script_counts[i] * inv_m
 
-    # Structural channels (indices 27..39)
+    # Structural channels (indices 27..47)
     feats[27] = digits * inv_m
     feats[28] = ws * inv_m
     feats[29] = code_p * inv_m
@@ -328,6 +347,9 @@ def extract_struct_features(text: str) -> np.ndarray:
 
     tokens = s.split()
     n_tok = len(tokens)
+    digit_only_tok = 0
+    punct_only_tok = 0
+    sym_in_word_tok = 0
     if n_tok > 0:
         single_tok = 0
         mixed_alnum_tok = 0
@@ -339,15 +361,23 @@ def extract_struct_features(text: str) -> np.ndarray:
                 single_tok += 1
             has_a = False
             has_d = False
+            has_sym = False
             for c in tok:
                 oc = ord(c)
                 if 48 <= oc <= 57:
                     has_d = True
                 elif (65 <= oc <= 90) or (97 <= oc <= 122) or oc >= 128:
                     has_a = True
-                if has_a and has_d:
-                    mixed_alnum_tok += 1
-                    break
+                elif c in _CODE_PUNCT:
+                    has_sym = True
+            if has_a and has_d:
+                mixed_alnum_tok += 1
+            elif has_d and not has_a and not has_sym:
+                digit_only_tok += 1
+            elif not has_a and not has_d:
+                punct_only_tok += 1
+            if has_a and has_sym:
+                sym_in_word_tok += 1
         feats[33] = single_tok / n_tok
         feats[34] = mixed_alnum_tok / n_tok
         avg_tl = tok_len_sum / n_tok
@@ -369,6 +399,17 @@ def extract_struct_features(text: str) -> np.ndarray:
     feats[37] = min(math.log1p(n) / 6.0, 2.0)
     feats[38] = min(math.log1p(n_tok) / 5.0, 2.0)
     feats[39] = min(avg_tl, 20.0) / 20.0
+
+    # Extra 8 noise / gibberish / OOD features (indices 40..47)
+    latn_total = script_counts[0] + script_counts[1]
+    feats[40] = (latin_vowels / latn_total) if latn_total > 0 else 0.0
+    feats[41] = len(char_freq) * inv_m
+    feats[42] = (len(bigram_set) / max(1, m - 1)) if m > 1 else 0.0
+    feats[43] = min(script_transitions * inv_m * 5.0, 1.0)
+    feats[44] = (digit_only_tok / n_tok) if n_tok > 0 else 0.0
+    feats[45] = (punct_only_tok / n_tok) if n_tok > 0 else 0.0
+    feats[46] = (sym_in_word_tok / n_tok) if n_tok > 0 else 0.0
+    feats[47] = hex_chars * inv_m
     return feats
 
 

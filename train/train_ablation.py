@@ -1,4 +1,4 @@
-"""Controlled Phase 1 architecture ablation trainer with BF16, Dev calibration, and INT8 export.
+"""Architecture trainer with BF16, hash feature dropout, auxiliary Noise/OOD head, Dev calibration, and INT8 export.
 
 Designed to be wrapped with `descend run --name <exp> -- uv run --group bench --group train python -m train.train_ablation ...`
 so step-level train/val losses stream live to the desktop monitor.
@@ -26,26 +26,36 @@ from train.script_guard import LABEL_TO_ID, NUM_CLASSES, V1_LABELS_ORDERED
 
 
 class MemCachedSplit:
-    """Fast memory-backed split supporting CSR hash slicing and dynamic byte padding."""
+    """Fast memory-mapped or RAM-backed split supporting CSR hash slicing and dynamic byte padding."""
 
-    def __init__(self, cache_dir: Path, split: str, *, need_hash: bool, need_bytes: bool) -> None:
+    def __init__(
+        self,
+        cache_dir: Path,
+        split: str,
+        *,
+        need_hash: bool,
+        need_bytes: bool,
+        mmap: bool = False,
+    ) -> None:
         self.split = split
         self.need_hash = need_hash
         self.need_bytes = need_bytes
+        mode = "r" if mmap else None
         self.labels = np.load(cache_dir / f"{split}_labels.npy")
         self.kinds = np.load(cache_dir / f"{split}_kinds.npy")
-        self.struct = np.load(cache_dir / f"{split}_struct.npy")
+        self.struct = np.load(cache_dir / f"{split}_struct.npy", mmap_mode=mode)
+        self.struct_dim = int(self.struct.shape[1])
         self.n = len(self.labels)
 
         if need_hash:
-            self.hash_ids = np.load(cache_dir / f"{split}_hash_ids.npy")
+            self.hash_ids = np.load(cache_dir / f"{split}_hash_ids.npy", mmap_mode=mode)
             self.hash_offsets = np.load(cache_dir / f"{split}_hash_offsets.npy")
         else:
             self.hash_ids = None
             self.hash_offsets = None
 
         if need_bytes:
-            self.byte_ids = np.load(cache_dir / f"{split}_byte_ids.npy")
+            self.byte_ids = np.load(cache_dir / f"{split}_byte_ids.npy", mmap_mode=mode)
             self.byte_lens = np.load(cache_dir / f"{split}_byte_lens.npy")
         else:
             self.byte_ids = None
@@ -56,7 +66,7 @@ class MemCachedSplit:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz = len(idx)
         y = torch.from_numpy(self.labels[idx].astype(np.int64)).to(device, non_blocking=True)
-        st = torch.from_numpy(self.struct[idx].astype(np.float32)).to(device, non_blocking=True)
+        st = torch.from_numpy(np.asarray(self.struct[idx], dtype=np.float32)).to(device, non_blocking=True)
 
         if self.need_hash:
             assert self.hash_ids is not None and self.hash_offsets is not None
@@ -64,13 +74,12 @@ class MemCachedSplit:
             ends = self.hash_offsets[idx + 1]
             lens = ends - starts
             total_h = int(lens.sum())
-            # Vectorized CSR gather via repeat + offset arithmetic (zero Python loop!)
             local_offsets = np.empty(bsz, dtype=np.int64)
             local_offsets[0] = 0
             if bsz > 1:
                 np.cumsum(lens[:-1], out=local_offsets[1:])
             flat_pos = np.repeat(starts - local_offsets, lens) + np.arange(total_h, dtype=np.int64)
-            h_ids = torch.from_numpy(self.hash_ids[flat_pos].astype(np.int64)).to(device, non_blocking=True)
+            h_ids = torch.from_numpy(np.asarray(self.hash_ids[flat_pos], dtype=np.int64)).to(device, non_blocking=True)
             h_off = torch.from_numpy(local_offsets).to(device, non_blocking=True)
         else:
             h_ids = torch.empty(0, dtype=torch.long, device=device)
@@ -80,7 +89,7 @@ class MemCachedSplit:
             assert self.byte_ids is not None and self.byte_lens is not None
             blens = self.byte_lens[idx]
             max_l = max(8, int(blens.max()))
-            raw_b = self.byte_ids[idx, :max_l].astype(np.int64)
+            raw_b = np.asarray(self.byte_ids[idx, :max_l], dtype=np.int64)
             pos = np.arange(max_l, dtype=np.uint16)[None, :]
             raw_b[pos >= blens[:, None]] = BYTE_PAD_ID
             b_ids = torch.from_numpy(raw_b).to(device, non_blocking=True)
@@ -98,31 +107,39 @@ def evaluate_dev(
     *,
     batch_size: int = 2048,
     use_amp: bool = True,
-) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor]:
+) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor | None, torch.Tensor]:
     model.eval()
     all_logits: list[torch.Tensor] = []
+    all_noise: list[torch.Tensor] = []
     all_y: list[torch.Tensor] = []
     total_loss = 0.0
     total_n = 0
+    has_aux = hasattr(model, "forward_with_aux")
 
     for start in range(0, dev.n, batch_size):
         idx = np.arange(start, min(dev.n, start + batch_size))
         h_ids, h_off, b_ids, st, y = dev.get_batch(idx, device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
-            logits = model(h_ids, h_off, b_ids, st)
+            if has_aux:
+                logits, n_logit = model.forward_with_aux(h_ids, h_off, b_ids, st)  # type: ignore[operator]
+            else:
+                logits = model(h_ids, h_off, b_ids, st)
+                n_logit = None
             loss = F.cross_entropy(logits.float(), y)
         total_loss += float(loss.item()) * len(idx)
         total_n += len(idx)
         all_logits.append(logits.float().cpu())
+        if n_logit is not None:
+            all_noise.append(n_logit.float().cpu())
         all_y.append(y.cpu())
 
     logits_t = torch.cat(all_logits, dim=0)
+    noise_t = torch.cat(all_noise, dim=0) if all_noise else None
     y_t = torch.cat(all_y, dim=0)
     preds = logits_t.argmax(dim=1)
     correct = (preds == y_t).numpy()
     overall_acc = float(correct.mean())
 
-    # Macro-F1 across 112 classes
     y_np = y_t.numpy()
     p_np = preds.numpy()
     f1s: list[float] = []
@@ -149,15 +166,16 @@ def evaluate_dev(
         "val_macro_f1": round(macro_f1, 5),
         "by_kind": by_kind,
     }
-    return metrics, logits_t, y_t
+    return metrics, logits_t, noise_t, y_t
 
 
 def fit_temperature_and_threshold(
     logits: torch.Tensor,
     y: torch.Tensor,
     kinds: np.ndarray,
-) -> tuple[float, float, float, float]:
-    """Fit post-hoc temperature T on dev NLL and find clean-text <=1% FPR abstention threshold."""
+    noise_logits: torch.Tensor | None = None,
+) -> tuple[float, float, float, float, float]:
+    """Fit post-hoc temperature T on dev NLL, clean <=1% FPR threshold, and optional noise_head threshold."""
     log_t = torch.zeros(1, requires_grad=True)
     opt = torch.optim.LBFGS([log_t], lr=0.1, max_iter=50)
 
@@ -177,7 +195,6 @@ def fit_temperature_and_threshold(
     preds_np = preds.numpy()
     correct_np = (preds == y).numpy()
 
-    # ECE (15 bins)
     ece = 0.0
     bins = np.linspace(0.0, 1.0, 16)
     for b0, b1 in itertools.pairwise(bins):
@@ -185,10 +202,9 @@ def fit_temperature_and_threshold(
         if m.any():
             ece += float(m.mean()) * abs(float(correct_np[m].mean()) - float(max_p_np[m].mean()))
 
-    # Choose default reliability threshold holding FPR <= 1.0% on clean native dev samples
     zxx_id = LABEL_TO_ID["zxx_Zxxx"]
     und_id = LABEL_TO_ID["und_Zyyy"]
-    clean_mask = kinds == 0  # native clean prose/dialogue
+    clean_mask = kinds == 0
     clean_probs = max_p_np[clean_mask]
     clean_noise_pred = (preds_np[clean_mask] == zxx_id) | (preds_np[clean_mask] == und_id)
     base_fpr = float(clean_noise_pred.mean())
@@ -199,16 +215,21 @@ def fit_temperature_and_threshold(
         rel_thresh = 0.0
     rel_thresh = round(float(np.clip(rel_thresh, 0.0, 0.90)), 4)
 
-    # Report calibrated NLL
+    noise_thresh = 0.75
+    if noise_logits is not None:
+        n_probs = torch.sigmoid(noise_logits).numpy()
+        # Pick noise_head threshold holding FPR <= 0.5% on clean native dev text
+        noise_thresh = round(float(np.clip(np.quantile(n_probs[clean_mask], 0.995), 0.35, 0.98)), 4)
+
     nll = float(F.cross_entropy(logits / temp_val, y).item())
-    return round(temp_val, 4), rel_thresh, round(ece, 5), round(nll, 5)
+    return round(temp_val, 4), rel_thresh, noise_thresh, round(ece, 5), round(nll, 5)
 
 
 def export_hashlinear_int8(model: HashLinearNet, out_path: Path, rel_thresh: float) -> float:
     """Export HashLinearNet to a compact pure-NumPy INT8 .npz artifact (zero PyTorch at inference)."""
     state = {k: v.detach().cpu().float().numpy() for k, v in model.state_dict().items()}
-    emb_w = state["emb.weight"]  # [H, D]
-    # Per-row symmetric INT8 quantization keeps full dynamic range with tiny 4-byte scale per bucket
+    # Drop training-only padding bucket row if present
+    emb_w = state["emb.weight"][: model.num_buckets]
     scales = np.max(np.abs(emb_w), axis=1, keepdims=True) / 127.0
     scales = np.where(scales < 1e-8, 1.0, scales).astype(np.float16)
     emb_q = np.clip(np.round(emb_w / scales.astype(np.float32)), -127, 127).astype(np.int8)
@@ -225,6 +246,7 @@ def export_hashlinear_int8(model: HashLinearNet, out_path: Path, rel_thresh: flo
         fc2_b=state["fc2.bias"].astype(np.float32),
         temperature=np.array([float(model.temperature.item())], dtype=np.float32),
         rel_thresh=np.array([rel_thresh], dtype=np.float32),
+        struct_dim=np.array([model.struct_dim], dtype=np.int32),
         labels=np.array(V1_LABELS_ORDERED),
     )
     return round(out_path.stat().st_size / (1024 * 1024), 2)
@@ -242,10 +264,14 @@ def train_experiment(args: argparse.Namespace) -> None:
     need_hash = args.arch in ("hash_linear", "hybrid")
     need_bytes = args.arch in ("byte_cnn", "hybrid")
 
-    print(f"[{args.name}] Loading cache from {cache_dir} (arch={args.arch}, device={device})...", flush=True)
-    train_ds = MemCachedSplit(cache_dir, "train", need_hash=need_hash, need_bytes=need_bytes)
-    dev_ds = MemCachedSplit(cache_dir, "dev", need_hash=need_hash, need_bytes=need_bytes)
-    print(f"[{args.name}] Train={train_ds.n:,} | Dev={dev_ds.n:,}", flush=True)
+    print(
+        f"[{args.name}] Loading cache from {cache_dir} (arch={args.arch}, device={device}, mmap={args.mmap})...",
+        flush=True,
+    )
+    train_ds = MemCachedSplit(cache_dir, "train", need_hash=need_hash, need_bytes=need_bytes, mmap=args.mmap)
+    dev_ds = MemCachedSplit(cache_dir, "dev", need_hash=need_hash, need_bytes=need_bytes, mmap=False)
+    struct_dim = train_ds.struct_dim
+    print(f"[{args.name}] Train={train_ds.n:,} | Dev={dev_ds.n:,} | Classes={NUM_CLASSES} | StructDim={struct_dim}", flush=True)
 
     if args.arch == "hash_linear":
         model: nn.Module = HashLinearNet(
@@ -253,15 +279,21 @@ def train_experiment(args: argparse.Namespace) -> None:
             embed_dim=args.hash_dim,
             hidden_dim=args.hidden_dim,
             num_classes=NUM_CLASSES,
+            struct_dim=struct_dim,
             dropout=args.dropout,
+            feat_drop=args.feat_drop,
+            use_pad_bucket=True,
         )
     elif args.arch == "byte_cnn":
         model = ByteCNNNet(
-            byte_embed_dim=48,
-            branch_channels=96,
-            cnn_out_dim=256,
+            byte_embed_dim=args.byte_embed_dim,
+            branch_channels=args.branch_channels,
+            cnn_out_dim=args.cnn_out_dim,
             hidden_dim=args.hidden_dim,
             num_classes=NUM_CLASSES,
+            struct_dim=struct_dim,
+            num_dilated_blocks=args.dilated_blocks,
+            has_noise_head=args.noise_head,
             dropout=args.dropout,
         )
     elif args.arch == "hybrid":
@@ -273,6 +305,7 @@ def train_experiment(args: argparse.Namespace) -> None:
             cnn_out_dim=192,
             hidden_dim=args.hidden_dim,
             num_classes=NUM_CLASSES,
+            struct_dim=struct_dim,
             dropout=args.dropout,
             modality_drop=args.modality_drop,
         )
@@ -284,31 +317,34 @@ def train_experiment(args: argparse.Namespace) -> None:
     dense_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith("emb."))
     print(f"[{args.name}] Total params: {total_params:,} (dense={dense_params:,})", flush=True)
 
-    # Separate weight decay for huge sparse embedding table vs dense MLP/CNN weights
     emb_params = [p for n, p in model.named_parameters() if n.startswith("emb.")]
     other_params = [p for n, p in model.named_parameters() if not n.startswith("emb.")]
     param_groups = []
     if emb_params:
-        param_groups.append({"params": emb_params, "weight_decay": 1e-6, "lr": args.lr * 1.5})
-    param_groups.append({"params": other_params, "weight_decay": 1e-4, "lr": args.lr})
+        param_groups.append({"params": emb_params, "weight_decay": args.emb_wd, "lr": args.lr * args.emb_lr_mult})
+    param_groups.append({"params": other_params, "weight_decay": args.weight_decay, "lr": args.lr})
     optimizer = torch.optim.AdamW(param_groups)
 
     steps_per_epoch = math.ceil(train_ds.n / args.batch_size)
     total_steps = steps_per_epoch * args.epochs
-    warmup_steps = max(50, int(total_steps * 0.05))
+    warmup_steps = max(100, int(total_steps * 0.04))
 
     def _lr_scale(step: int) -> float:
         if step < warmup_steps:
             return (step + 1) / warmup_steps
         prog = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+        return 0.04 + 0.96 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_scale)
+
+    zxx_id = LABEL_TO_ID["zxx_Zxxx"]
+    und_id = LABEL_TO_ID["und_Zyyy"]
+    has_aux = isinstance(model, ByteCNNNet) and model.noise_head is not None
 
     rng = np.random.default_rng(args.seed)
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    best_acc = -1.0
+    best_score = -1e9 if args.select_by == "val_acc" else 1e9
     best_state: dict[str, torch.Tensor] | None = None
     global_step = 0
     t_start = time.perf_counter()
@@ -326,16 +362,26 @@ def train_experiment(args: argparse.Namespace) -> None:
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                logits = model(h_ids, h_off, b_ids, st)
-                loss = F.cross_entropy(logits.float(), y, label_smoothing=args.label_smoothing)
+                if has_aux:
+                    logits, n_logit = model.forward_with_aux(h_ids, h_off, b_ids, st)  # type: ignore[operator]
+                    loss = F.cross_entropy(logits.float(), y, label_smoothing=args.label_smoothing)
+                    if n_logit is not None:
+                        y_noise = ((y == zxx_id) | (y == und_id)).float()
+                        # Moderate pos_weight boosts low-FPR recall without hurting clean-text precision
+                        bce = F.binary_cross_entropy_with_logits(
+                            n_logit.float(), y_noise, pos_weight=torch.tensor(2.0, device=device)
+                        )
+                        loss = loss + args.noise_loss_weight * bce
+                else:
+                    logits = model(h_ids, h_off, b_ids, st)
+                    loss = F.cross_entropy(logits.float(), y, label_smoothing=args.label_smoothing)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
             scheduler.step()
 
             global_step += 1
-            loss_val = float(loss.item())
-            running_loss += loss_val
+            running_loss += float(loss.item())
             running_steps += 1
 
             if global_step % args.log_every == 0 or global_step == 1:
@@ -349,22 +395,28 @@ def train_experiment(args: argparse.Namespace) -> None:
                 running_loss = 0.0
                 running_steps = 0
 
-        dev_metrics, _, _ = evaluate_dev(model, dev_ds, device, batch_size=args.batch_size)
+        dev_metrics, _, _, _ = evaluate_dev(model, dev_ds, device, batch_size=2048)
         ep_sec = time.perf_counter() - t_ep
         print(
             f"[epoch {epoch}] val_loss={dev_metrics['val_loss']:.4f} val_acc={dev_metrics['val_acc']*100:.2f}% "
             f"val_f1={dev_metrics['val_macro_f1']*100:.2f}% ep_sec={ep_sec:.1f}s kinds={dev_metrics['by_kind']}",
             flush=True,
         )
-        if dev_metrics["val_acc"] > best_acc:
-            best_acc = dev_metrics["val_acc"]
+        is_better = (
+            dev_metrics["val_acc"] > best_score
+            if args.select_by == "val_acc"
+            else dev_metrics["val_loss"] < best_score
+        )
+        if is_better:
+            best_score = dev_metrics["val_acc"] if args.select_by == "val_acc" else dev_metrics["val_loss"]
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
-    # Restore best checkpoint & fit post-hoc Dev calibration temperature + clean FPR threshold
     assert best_state is not None
     model.load_state_dict(best_state)
-    final_metrics, dev_logits, dev_y = evaluate_dev(model, dev_ds, device, batch_size=args.batch_size)
-    temp, rel_thresh, ece, cal_nll = fit_temperature_and_threshold(dev_logits, dev_y, dev_ds.kinds)
+    final_metrics, dev_logits, dev_noise, dev_y = evaluate_dev(model, dev_ds, device, batch_size=2048)
+    temp, rel_thresh, noise_thresh, ece, cal_nll = fit_temperature_and_threshold(
+        dev_logits, dev_y, dev_ds.kinds, dev_noise
+    )
     model.temperature.fill_(temp)  # type: ignore[operator]
 
     ckpt_path = out_dir / f"{args.name}.pt"
@@ -375,10 +427,12 @@ def train_experiment(args: argparse.Namespace) -> None:
         "labels": list(V1_LABELS_ORDERED),
         "temperature": temp,
         "rel_thresh": rel_thresh,
+        "noise_thresh": noise_thresh,
         "dev_metrics": {
             **final_metrics,
             "temperature": temp,
             "rel_thresh_1pct_fpr": rel_thresh,
+            "noise_thresh_05pct_fpr": noise_thresh,
             "dev_ece": ece,
             "dev_calibrated_nll": cal_nll,
             "train_sec": round(time.perf_counter() - t_start, 1),
@@ -403,28 +457,41 @@ def train_experiment(args: argparse.Namespace) -> None:
     print(
         f"[{args.name}] FINISHED in {payload['dev_metrics']['train_sec']}s | "
         f"dev_acc={final_metrics['val_acc']*100:.2f}% | dev_f1={final_metrics['val_macro_f1']*100:.2f}% | "
-        f"T={temp} | ECE={ece:.4f} | rel_thresh={rel_thresh} | ckpt={ckpt_mb}MB"
+        f"T={temp} | ECE={ece:.4f} | rel_thresh={rel_thresh} | noise_thresh={noise_thresh} | ckpt={ckpt_mb}MB"
         + (f" | int8={int8_mb}MB" if int8_mb is not None else ""),
         flush=True,
     )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train a Phase 1 lect architecture candidate.")
+    parser = argparse.ArgumentParser(description="Train a lect architecture candidate.")
     parser.add_argument("--name", type=str, required=True)
     parser.add_argument("--arch", type=str, choices=["hash_linear", "byte_cnn", "hybrid"], required=True)
-    parser.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parent / "data" / "pilot_v1")
-    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent / "checkpoints" / "pilot_v1")
-    parser.add_argument("--epochs", type=int, default=6)
-    parser.add_argument("--batch-size", type=int, default=1024)
+    parser.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v2")
+    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent / "checkpoints" / "scale_v2")
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=2048)
     parser.add_argument("--lr", type=float, default=2.5e-3)
     parser.add_argument("--num-buckets", type=int, default=DEFAULT_NUM_BUCKETS)
-    parser.add_argument("--hash-dim", type=int, default=96)
-    parser.add_argument("--hidden-dim", type=int, default=192)
-    parser.add_argument("--dropout", type=float, default=0.12)
+    parser.add_argument("--hash-dim", type=int, default=64)
+    parser.add_argument("--byte-embed-dim", type=int, default=64)
+    parser.add_argument("--branch-channels", type=int, default=128)
+    parser.add_argument("--cnn-out-dim", type=int, default=320)
+    parser.add_argument("--dilated-blocks", type=int, default=2)
+    parser.add_argument("--noise-head", action="store_true", default=True)
+    parser.add_argument("--no-noise-head", dest="noise_head", action="store_false")
+    parser.add_argument("--noise-loss-weight", type=float, default=0.35)
+    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--dropout", type=float, default=0.15)
+    parser.add_argument("--feat-drop", type=float, default=0.15)
+    parser.add_argument("--emb-wd", type=float, default=2e-3)
+    parser.add_argument("--emb-lr-mult", type=float, default=1.0)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--select-by", choices=["val_loss", "val_acc"], default="val_loss")
     parser.add_argument("--modality-drop", type=float, default=0.10)
     parser.add_argument("--label-smoothing", type=float, default=0.02)
-    parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument("--log-every", type=int, default=200)
+    parser.add_argument("--mmap", action="store_true")
     parser.add_argument("--seed", type=int, default=20261212)
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args()

@@ -131,16 +131,43 @@ def apply_orthography_aug(text: str, label: str, rng: random.Random) -> str | No
 def inject_loanword_mix(matrix_text: str, foreign_pool: list[str], rng: random.Random) -> str:
     """Inject 1-2 short tokens from another language into matrix_text, keeping matrix label."""
     words = matrix_text.split()
-    if len(words) < 4 or not foreign_pool:
+    if len(words) < 3 or not foreign_pool:
         return matrix_text
-    foreign_toks = rng.choice(foreign_pool).split()
+    foreign_toks = [t for t in rng.choice(foreign_pool).split() if 2 <= len(t) <= 14]
     if not foreign_toks:
         return matrix_text
-    span_len = 1 if rng.random() < 0.75 else min(2, len(foreign_toks))
+    span_len = 1 if rng.random() < 0.78 else min(2, len(foreign_toks))
     start = rng.randint(0, max(0, len(foreign_toks) - span_len))
     insert_span = " ".join(foreign_toks[start : start + span_len])
-    pos = rng.randint(1, len(words) - 1)
+    pos = rng.randint(1, len(words)) if len(words) <= 4 else rng.randint(1, len(words) - 1)
     out = words[:pos] + [insert_span] + words[pos:]
+    return " ".join(out)
+
+
+def mix_code_switch(primary_text: str, secondary_text: str, rng: random.Random) -> str:
+    """Blend 65-80% tokens of primary language with 20-35% tokens of secondary language.
+
+    Builds realistic Hinglish (`hin_Latn` + `eng_Latn`) and Spanglish (`spa_Latn` + `eng_Latn`)
+    code-switched utterances strictly from source-disjoint training pools.
+    """
+    p_words = primary_text.split()
+    s_words = secondary_text.split()
+    if len(p_words) < 3 or len(s_words) < 2:
+        return primary_text
+    p_take = p_words[: rng.randint(3, min(14, len(p_words)))]
+    n_ins = max(1, min(len(s_words), int(len(p_take) * rng.uniform(0.22, 0.42))))
+    s_start = rng.randint(0, max(0, len(s_words) - n_ins))
+    s_chunk = s_words[s_start : s_start + n_ins]
+
+    if rng.random() < 0.55:
+        # Clause-level switch: primary + secondary or secondary + primary
+        if rng.random() < 0.65:
+            return " ".join(p_take + s_chunk)
+        return " ".join(s_chunk + p_take)
+    # Intra-sentential token insertion
+    out = list(p_take)
+    for tok in s_chunk:
+        out.insert(rng.randint(0, len(out)), tok)
     return " ".join(out)
 
 
@@ -179,10 +206,13 @@ _EMOJIS = "😀😂🔥🚀✅❌⚠️💡🎉✨👍❤️🤖📦🔧🐛📊
 
 
 def generate_zxx_sample(rng: random.Random) -> str:
-    """Procedurally generate diverse non-linguistic / code / structured noise samples."""
+    """Procedurally generate diverse non-linguistic / code / structured noise / gibberish samples."""
     kind = rng.choices(
-        ["code_py", "code_js_rs", "sql_cli", "json_yaml", "url_path", "log_trace", "numbers_id", "symbols_mash"],
-        weights=[0.18, 0.18, 0.12, 0.12, 0.12, 0.12, 0.08, 0.08],
+        [
+            "code_py", "code_js_rs", "sql_cli", "json_yaml", "url_path",
+            "log_trace", "numbers_id", "symbols_mash", "gibberish", "sku_regex_latex",
+        ],
+        weights=[0.13, 0.13, 0.09, 0.09, 0.09, 0.09, 0.08, 0.07, 0.14, 0.09],
     )[0]
     v1, v2, v3 = rng.sample(_VARS, 3)
     fn = rng.choice(_FUNCS)
@@ -264,6 +294,50 @@ def generate_zxx_sample(rng: random.Random) -> str:
             f"2026-{(n1%12)+1:02d}-{(n2%28)+1:02d} {(n1%24):02d}:{(n2%60):02d}:{(n1*3%60):02d}",
             f"f(x) = {n1%9+1}x^2 + {n2%9+1}x - {n1%7+1} = 0",
             " ".join(str(rng.randint(0, 99999)) for _ in range(rng.randint(2, 8))),
+        ]
+        return rng.choice(templates)
+
+    if kind == "gibberish":
+        # Crucial for CHALIS non-language robustness: random letter runs, consonant clusters,
+        # pronounceable nonsense syllables, and mixed-case random token sequences
+        g_sub = rng.random()
+        if g_sub < 0.30:
+            # Pure random lowercase/mixed ASCII gibberish words
+            n_w = rng.randint(1, 8)
+            alpha = string.ascii_lowercase if rng.random() < 0.6 else string.ascii_letters
+            return " ".join("".join(rng.choices(alpha, k=rng.randint(3, 12))) for _ in range(n_w))
+        if g_sub < 0.55:
+            # Consonant-heavy / low-vowel keyboard mash
+            cons = "bcdfghjklmnpqrstvwxz"
+            n_w = rng.randint(1, 6)
+            return " ".join("".join(rng.choices(cons, k=rng.randint(4, 11))) for _ in range(n_w))
+        if g_sub < 0.80:
+            # Random pronounceable pseudo-words (high-entropy CV/CVC nonsense that fools bag-of-ngrams)
+            c_pool = "bcdfghjklmnpqrstvwxz"
+            v_pool = "aeiou"
+            words_g = []
+            for _ in range(rng.randint(2, 9)):
+                syls = []
+                for _ in range(rng.randint(2, 5)):
+                    syls.append(rng.choice(c_pool) + rng.choice(v_pool) + (rng.choice(c_pool) if rng.random() < 0.35 else ""))
+                words_g.append("".join(syls))
+            return " ".join(words_g)
+        # Random Unicode Latin/punctuation/digit soup
+        soup = string.ascii_letters + string.digits + "_-./:@#~*?!"
+        return " ".join("".join(rng.choices(soup, k=rng.randint(4, 14))) for _ in range(rng.randint(1, 5)))
+
+    if kind == "sku_regex_latex":
+        h = hashlib.sha256(f"sku-{n1}-{n2}-{v1}".encode()).hexdigest()
+        sku_p = "".join(rng.choices(string.ascii_uppercase, k=rng.randint(2, 4)))
+        templates = [
+            f"{sku_p}-{n1:04d}-{h[:4].upper()}-REV{n2 % 9}",
+            f"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{{{n1 % 4 + 2},}}$",
+            f"\\frac{{{n1}x^2 + {n2 % 99}y}}{{\\sqrt{{\\alpha^2 + \\beta^2}}}} = \\sum_{{i=1}}^{{{n1 % 20 + 2}}} a_i",
+            f"0x{h[:8]} 0x{h[8:16]} 0x{h[16:24]} 0x{h[24:32]}",
+            f"fe80::{h[:4]}:{h[4:8]}:{h[8:12]}:{h[12:16]}/64",
+            f"{rng.uniform(-90, 90):.5f}, {rng.uniform(-180, 180):.5f} ({n1}m ASL)",
+            f"v{n1 % 12}.{n2 % 40}.{n1 % 15}-rc.{n2 % 7}+build.{h[:7]}",
+            f"| col_{v1} | col_{v2} | col_{v3} |\n| --- | ---: | :---: |\n| {n1} | {n2} | {h[:6]} |",
         ]
         return rng.choice(templates)
 

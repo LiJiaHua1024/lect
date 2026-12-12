@@ -24,15 +24,14 @@ COMPARE_ORDER: list[str] = [
     "openlid_v3",
     "glotlid_v4",
     "py3langid",
-    "lect_exp_a_int8",
-    "lect_exp_b_cnn",
-    "lect_exp_c_hybrid",
     "lect_exp_d_cascade_ab",
-    "lect_exp_d_cascade",
+    "lect_v2_stage1_int8",
+    "lect_v2_stage2_cnn",
+    "lect_v2_cascade",
 ]
 
 
-def build_ablation_report(split: str, models: list[str]) -> Path:
+def build_ablation_report(split: str, models: list[str], prefix: str = "phase2a") -> Path:
     raw_dir = REPORTS_DIR / "raw" / split
     results: list[dict[str, Any]] = []
     for m in models:
@@ -53,39 +52,50 @@ def build_ablation_report(split: str, models: list[str]) -> Path:
         if lc:
             len_map[name] = lc
 
-    roc_chart = REPORTS_DIR / f"phase1_ablation_roc_{split}.png"
-    len_chart = REPORTS_DIR / f"phase1_ablation_length_{split}.png"
+    roc_chart = REPORTS_DIR / f"{prefix}_roc_{split}.png"
+    len_chart = REPORTS_DIR / f"{prefix}_length_{split}.png"
 
     featured_roc = [
         m
-        for m in ("eldc", "glotlid_v4", "py3langid", "lect_exp_a_int8", "lect_exp_b_cnn", "lect_exp_d_cascade_ab")
+        for m in ("eldc", "glotlid_v4", "py3langid", "lect_v2_stage1_int8", "lect_v2_stage2_cnn", "lect_v2_cascade")
         if m in roc_map
     ]
+    if len(featured_roc) < 4:
+        featured_roc = [
+            m
+            for m in ("eldc", "glotlid_v4", "py3langid", "lect_exp_a_int8", "lect_exp_b_cnn", "lect_exp_d_cascade_ab")
+            if m in roc_map
+        ]
     if roc_map:
         plot_partial_roc(
             roc_map,
             roc_chart,
             max_fpr=0.05,
-            title=f"Phase 1 Ablation ({split}): T7 Noise Abstention (FPR <= 5%)",
+            title=f"LectBench-{split.capitalize()}: T7 Noise Abstention (FPR <= 5%)",
             featured_models=featured_roc,
         )
     if len_map:
-        featured_len = {
-            m: len_map[m]
-            for m in ("eldc", "lingua_high", "glotlid_v4", "lect_exp_a_int8", "lect_exp_b_cnn", "lect_exp_c_hybrid", "lect_exp_d_cascade_ab")
-            if m in len_map
-        }
+        cand_len = (
+            "eldc",
+            "lingua_high",
+            "glotlid_v4",
+            "lect_exp_d_cascade_ab",
+            "lect_v2_stage1_int8",
+            "lect_v2_stage2_cnn",
+            "lect_v2_cascade",
+        )
+        featured_len = {m: len_map[m] for m in cand_len if m in len_map}
         plot_length_decay(
             featured_len,
             len_chart,
             metric_key="all_micro_acc",
-            title=f"Phase 1 Ablation ({split}): Accuracy vs. Length (T1-T3, Shared-54)",
+            title=f"LectBench-{split.capitalize()}: Accuracy vs. Length (T1-T3, Shared-54)",
         )
 
     lines: list[str] = [
-        f"# Phase 1 Architecture Ablation Report (`LectBench-{split}`)",
+        f"# `lect` Evaluation Report (`{prefix}` on `LectBench-{split}`)",
         "",
-        "Controlled apples-to-apples comparison on `LectBench-Fast v0.2` (10,157 samples) between existing mainstream baselines and Phase 1 `lect` pilot models (all trained on identical source-disjoint, decontaminated Pilot v1 corpus across 112 classes).",
+        f"Controlled apples-to-apples comparison on `LectBench-{split.capitalize()} v0.2` between existing mainstream baselines and `lect` models (all trained strictly on source-disjoint, decontaminated corpora).",
         "",
         "## 1. Overall 8-Track Summary",
         "",
@@ -248,18 +258,19 @@ def build_ablation_report(split: str, models: list[str]) -> Path:
         )
     lines.extend(["", f"![Partial ROC]({roc_chart.name})", ""])
 
-    out_md = REPORTS_DIR / f"phase1_ablation_{split}.md"
+    out_md = REPORTS_DIR / f"{prefix}_{split}.md"
     out_md.write_text("\n".join(lines), encoding="utf-8")
     print(f"Wrote {out_md}")
     return out_md
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build Phase 1 ablation comparison report.")
+    parser = argparse.ArgumentParser(description="Build comparison report.")
     parser.add_argument("--split", default="fast")
+    parser.add_argument("--prefix", default="phase2a")
     parser.add_argument("--models", nargs="*", default=COMPARE_ORDER)
     args = parser.parse_args()
-    build_ablation_report(args.split, args.models)
+    build_ablation_report(args.split, args.models, prefix=args.prefix)
 
 
 if __name__ == "__main__":

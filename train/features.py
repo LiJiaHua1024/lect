@@ -13,9 +13,9 @@ import numpy as np
 
 from train.script_guard import D_STRUCT, extract_struct_features
 
-DEFAULT_NUM_BUCKETS = 262_144  # 2^18; mask = 0x3FFFF
+DEFAULT_NUM_BUCKETS = 524_288  # 2^19; mask = 0x7FFFF
 DEFAULT_MAX_HASHES = 384
-DEFAULT_MAX_BYTES = 256
+DEFAULT_MAX_BYTES = 192
 BYTE_PAD_ID = 256
 
 _WS_RE = re.compile(r"\s+")
@@ -54,15 +54,20 @@ def extract_hash_ids(
     ids: list[int] = []
     append = ids.append
 
-    # 1. Word unigrams (high value for 1-10 char words, loanwords, close cousins)
+    # 1. Word unigrams & bigrams (high value for 1-25 char phrases, loanwords, close cousins)
     tokens = norm.split(" ")
     single_toks = 0
+    valid_words: list[str] = []
     for tok in tokens[:48]:
         tl = len(tok)
         if tl == 1:
             single_toks += 1
         elif 2 <= tl <= 20:
             append(crc32(("w:" + tok).encode("utf-8")) & mask)
+            valid_words.append(tok)
+    if 2 <= len(valid_words) <= 18:
+        for i in range(len(valid_words) - 1):
+            append(crc32(("b:" + valid_words[i] + "_" + valid_words[i + 1]).encode("utf-8")) & mask)
 
     # 2. Non-ASCII character unigrams (critical for zho_Hans/zho_Hant/yue_Hant/jpn/vie)
     for ch in norm[:160]:

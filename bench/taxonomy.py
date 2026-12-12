@@ -404,21 +404,34 @@ V1_CORE_NATIVE_LABELS: tuple[str, ...] = (
 )
 
 V1_CORE_ROMANIZED_LABELS: tuple[str, ...] = (
+    # East & Southeast Asian
     "zho_Latn",  # Toneless Pinyin
     "jpn_Latn",  # Romaji
     "kor_Latn",  # Romanized Korean
+    "tha_Latn",  # Roman Thai
+    # South Asian (14 major languages covering >96% of South Asian internet speakers)
     "hin_Latn",  # Hinglish / Roman Hindi
     "urd_Latn",  # Roman Urdu
     "ben_Latn",  # Roman Bengali
     "tam_Latn",  # Roman Tamil
     "tel_Latn",  # Roman Telugu
+    "mar_Latn",  # Roman Marathi
+    "guj_Latn",  # Roman Gujarati
+    "kan_Latn",  # Roman Kannada
+    "mal_Latn",  # Roman Malayalam
+    "pan_Latn",  # Roman Punjabi
+    "nep_Latn",  # Roman Nepali
+    "ori_Latn",  # Roman Odia
+    "asm_Latn",  # Roman Assamese
+    "sin_Latn",  # Roman Sinhala
+    # Middle Eastern & European Cyrillic/Greek
     "ara_Latn",  # Arabizi
+    "fas_Latn",  # Finglish
+    "ell_Latn",  # Greeklish
     "rus_Latn",  # Translit Russian
     "ukr_Latn",  # Translit Ukrainian
-    "ell_Latn",  # Greeklish
-    "fas_Latn",  # Finglish
-    "tha_Latn",  # Roman Thai
     "bul_Latn",  # Roman Bulgarian
+    "mkd_Latn",  # Roman Macedonian
 )
 
 V1_SPECIAL_LABELS: tuple[str, ...] = ("zxx_Zxxx", "und_Zyyy")
@@ -536,11 +549,15 @@ def canonicalize_strict(label: str) -> str:
         "cmn_Hant": "zho_Hant",
         "cmn_Latn": "zho_Latn",
         "yue_Hani": "yue_Hant",
+        "arb_Arab": "ara_Arab",
         "arb_Latn": "ara_Latn",
         "arz_Latn": "ara_Latn",
         "apc_Latn": "ara_Latn",
         "ary_Latn": "ara_Latn",
         "aeb_Latn": "ara_Latn",
+        "pes_Arab": "fas_Arab",
+        "zsm_Latn": "msa_Latn",
+        "azj_Latn": "aze_Latn",
         "ory_Orya": "ori_Orya",
         "ory_Latn": "ori_Latn",
         "npi_Deva": "nep_Deva",

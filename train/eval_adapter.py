@@ -1,4 +1,4 @@
-"""LectBench DetectorAdapter implementations for Phase 1 lect models (pure-NumPy INT8, PyTorch CPU, Cascade)."""
+"""LectBench DetectorAdapter implementations for lect models (NumPy INT8, PyTorch CPU, Dual-Head Cascade)."""
 
 from __future__ import annotations
 
@@ -13,20 +13,52 @@ from bench.baselines import DetectorAdapter
 from bench.metrics import Prediction
 from bench.taxonomy import canonicalize_general, canonicalize_strict
 from train.features import (
-    BYTE_PAD_ID,
-    DEFAULT_MAX_BYTES,
     extract_byte_ids,
     extract_hash_ids,
     extract_struct_features,
 )
 
 PILOT_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "pilot_v1"
+V2_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "scale_v2"
 
 
 def _softmax_np(logits: np.ndarray) -> np.ndarray:
     z = logits - float(logits.max())
     e = np.exp(z)
     return e / float(e.sum())
+
+
+def _fuse_probs_with_noise(
+    logits: np.ndarray,
+    labels: list[str],
+    noise_prob: float | None,
+    noise_alpha: float = 0.5,
+) -> np.ndarray:
+    """Combine calibrated multiclass probabilities with Stage-2 binary noise_head probability."""
+    probs = _softmax_np(logits)
+    if noise_prob is None or noise_alpha <= 0.0:
+        return probs
+    p_n = float(np.clip(noise_prob, 0.0, 0.9999))
+    try:
+        zxx_i = labels.index("zxx_Zxxx")
+        und_i = labels.index("und_Zyyy")
+    except ValueError:
+        return probs
+    # Soft Bayesian mixture between multiclass posterior and binary noise head
+    cls_noise = float(probs[zxx_i] + probs[und_i])
+    fused_noise = (1.0 - noise_alpha) * cls_noise + noise_alpha * p_n
+    non_noise_mass = max(1e-7, 1.0 - cls_noise)
+    out = probs.copy()
+    scale_lang = (1.0 - fused_noise) / non_noise_mass
+    out *= scale_lang
+    # Split fused_noise between zxx and und using their relative multiclass preference
+    if cls_noise > 1e-6:
+        zxx_share = float(probs[zxx_i]) / cls_noise
+    else:
+        zxx_share = 0.85
+    out[zxx_i] = fused_noise * zxx_share
+    out[und_i] = fused_noise * (1.0 - zxx_share)
+    return out
 
 
 def _prediction_from_logits(
@@ -36,9 +68,10 @@ def _prediction_from_logits(
     rel_thresh: float,
     *,
     candidates: list[str] | None = None,
+    noise_prob: float | None = None,
+    noise_alpha: float = 0.0,
 ) -> Prediction:
     if candidates:
-        # Exact Bayesian candidate masking over calibrated logits
         cand_exact = {canonicalize_strict(c): c for c in candidates}
         cand_gen = {canonicalize_general(c): c for c in candidates}
         matched_idx: list[int] = []
@@ -72,7 +105,7 @@ def _prediction_from_logits(
                 raw_label=best_lbl,
             )
 
-    probs = _softmax_np(logits)
+    probs = _fuse_probs_with_noise(logits, labels, noise_prob, noise_alpha=noise_alpha)
     top_idx = np.argpartition(-probs, 10)[:10]
     top_idx = top_idx[np.argsort(-probs[top_idx])]
     top_k = [(labels[int(i)], float(probs[int(i)])) for i in top_idx]
@@ -95,7 +128,7 @@ class LectHashInt8Adapter(DetectorAdapter):
 
     def __init__(self, name: str = "lect_exp_a_int8", npz_path: Path | None = None) -> None:
         self.name = name
-        self.display_name = f"{name} (NumPy INT8, 112 langs)"
+        self.display_name = f"{name} (NumPy INT8)"
         self._npz_path = npz_path or (PILOT_CKPT_DIR / "exp_a_hashlinear_int8.npz")
         self._emb_q: np.ndarray | None = None
         self._emb_scale: np.ndarray | None = None
@@ -107,13 +140,14 @@ class LectHashInt8Adapter(DetectorAdapter):
         self._fc2_b: np.ndarray | None = None
         self._temp: float = 1.0
         self._rel_thresh: float = 0.0
+        self._struct_dim: int = 40
         self._labels: list[str] = []
         self._num_buckets: int = 262_144
 
     def load(self) -> None:
         data = np.load(self._npz_path, allow_pickle=False)
-        self._emb_q = np.ascontiguousarray(data["emb_q"])  # [H, D] int8
-        self._emb_scale = np.ascontiguousarray(data["emb_scale"].astype(np.float32))  # [H]
+        self._emb_q = np.ascontiguousarray(data["emb_q"])
+        self._emb_scale = np.ascontiguousarray(data["emb_scale"].astype(np.float32))
         self._num_buckets = int(self._emb_q.shape[0])
         self._in_norm_w = data["in_norm_w"].astype(np.float32)
         self._in_norm_b = data["in_norm_b"].astype(np.float32)
@@ -123,24 +157,25 @@ class LectHashInt8Adapter(DetectorAdapter):
         self._fc2_b = data["fc2_b"].astype(np.float32)
         self._temp = float(data["temperature"][0])
         self._rel_thresh = float(data["rel_thresh"][0])
+        self._struct_dim = int(data["struct_dim"][0]) if "struct_dim" in data else int(self._in_norm_w.shape[0] - self._emb_q.shape[1])
         self._labels = [str(x) for x in data["labels"].tolist()]
         self.model_size_mb = round(self._npz_path.stat().st_size / (1024 * 1024), 2)
 
     def supported_labels(self) -> set[str]:
         return set(self._labels)
 
-    def compute_logits(self, text: str) -> np.ndarray:
+    def compute_logits_with_struct(self, text: str) -> tuple[np.ndarray, np.ndarray]:
         assert self._emb_q is not None and self._emb_scale is not None
         assert self._in_norm_w is not None and self._in_norm_b is not None
         assert self._fc1_wt is not None and self._fc1_b is not None
         assert self._fc2_wt is not None and self._fc2_b is not None
 
         hids = extract_hash_ids(text, num_buckets=self._num_buckets)
-        # Dequantize only active buckets and average
         rows = self._emb_q[hids].astype(np.float32)
         rows *= self._emb_scale[hids, None]
         h_emb = rows.mean(axis=0)
-        st = extract_struct_features(text)
+        st_full = extract_struct_features(text)
+        st = st_full[: self._struct_dim]
         x = np.concatenate([h_emb, st])
         mean = float(x.mean())
         var = float(((x - mean) ** 2).mean())
@@ -148,6 +183,10 @@ class LectHashInt8Adapter(DetectorAdapter):
         h = x @ self._fc1_wt + self._fc1_b
         h *= 1.0 / (1.0 + np.exp(-np.clip(h, -20.0, 20.0)))
         logits = (h @ self._fc2_wt + self._fc2_b) / self._temp
+        return logits, st_full
+
+    def compute_logits(self, text: str) -> np.ndarray:
+        logits, _ = self.compute_logits_with_struct(text)
         return logits
 
     def predict_one(self, sample_id: str, text: str) -> Prediction:
@@ -164,16 +203,26 @@ class LectTorchAdapter(DetectorAdapter):
 
     supports_subset = True
 
-    def __init__(self, name: str, ckpt_path: Path, display_name: str | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        ckpt_path: Path,
+        display_name: str | None = None,
+        *,
+        noise_alpha: float = 0.50,
+    ) -> None:
         self.name = name
-        self.display_name = display_name or f"{name} (PyTorch CPU, 112 langs)"
+        self.display_name = display_name or f"{name} (PyTorch CPU)"
         self._ckpt_path = ckpt_path
+        self._noise_alpha = noise_alpha
         self._model: Any = None
         self._labels: list[str] = []
         self._temp: float = 1.0
         self._rel_thresh: float = 0.0
         self._arch: str = ""
         self._num_buckets: int = 262_144
+        self._struct_dim: int = 40
+        self._has_aux: bool = False
 
     def load(self) -> None:
         import torch
@@ -185,10 +234,13 @@ class LectTorchAdapter(DetectorAdapter):
         cfg = payload["config"]
         self._arch = str(cfg["arch"])
         self._num_buckets = int(cfg.get("num_buckets", 262_144))
+        self._struct_dim = int(cfg.get("struct_dim", 40))
+        self._max_bytes = int(cfg.get("max_bytes", 192 if self._struct_dim >= 48 else 256))
         model = build_model_from_config(cfg)
         model.load_state_dict(payload["state_dict"])
         model.eval()
         self._model = model
+        self._has_aux = hasattr(model, "forward_with_aux") and bool(cfg.get("has_noise_head", False))
         self._labels = list(payload["labels"])
         self._temp = float(payload["temperature"])
         self._rel_thresh = float(payload["rel_thresh"])
@@ -197,7 +249,7 @@ class LectTorchAdapter(DetectorAdapter):
     def supported_labels(self) -> set[str]:
         return set(self._labels)
 
-    def compute_logits(self, text: str) -> np.ndarray:
+    def compute_logits_and_noise(self, text: str, st_full: np.ndarray | None = None) -> tuple[np.ndarray, float | None]:
         import torch
 
         with torch.inference_mode():
@@ -210,60 +262,92 @@ class LectTorchAdapter(DetectorAdapter):
                 off_t = torch.empty(0, dtype=torch.long)
 
             if self._arch in ("byte_cnn", "hybrid"):
-                raw = text.encode("utf-8", errors="ignore")
-                n = len(raw)
-                if n == 0:
-                    b_t = torch.full((1, 8), BYTE_PAD_ID, dtype=torch.long)
-                elif n <= DEFAULT_MAX_BYTES:
-                    pad_to = max(8, n)
-                    arr = np.full(pad_to, BYTE_PAD_ID, dtype=np.int64)
-                    arr[:n] = np.frombuffer(raw, dtype=np.uint8)
-                    b_t = torch.from_numpy(arr).unsqueeze(0)
-                else:
-                    b_t = torch.from_numpy(extract_byte_ids(text).astype(np.int64)).unsqueeze(0)
+                # Match training GroupNorm sequence length exactly (padded to max_bytes)
+                b_t = torch.from_numpy(extract_byte_ids(text, max_bytes=self._max_bytes).astype(np.int64)).unsqueeze(0)
             else:
                 b_t = torch.empty(0, dtype=torch.long)
 
-            st_t = torch.from_numpy(extract_struct_features(text)).unsqueeze(0)
+            st_vec = (st_full if st_full is not None else extract_struct_features(text))[: self._struct_dim]
+            st_t = torch.from_numpy(st_vec).unsqueeze(0)
+            if self._has_aux:
+                logits_t, n_logit_t = self._model.forward_with_aux(h_t, off_t, b_t, st_t)
+                logits = logits_t.squeeze(0).numpy() / self._temp
+                noise_p = float(torch.sigmoid(n_logit_t).item()) if n_logit_t is not None else None
+                return logits, noise_p
             logits = self._model(h_t, off_t, b_t, st_t).squeeze(0).numpy() / self._temp
-            return logits
+            return logits, None
+
+    def compute_logits(self, text: str) -> np.ndarray:
+        logits, _ = self.compute_logits_and_noise(text)
+        return logits
 
     def predict_one(self, sample_id: str, text: str) -> Prediction:
-        logits = self.compute_logits(text)
-        return _prediction_from_logits(sample_id, logits, self._labels, self._rel_thresh)
+        logits, noise_p = self.compute_logits_and_noise(text)
+        return _prediction_from_logits(
+            sample_id,
+            logits,
+            self._labels,
+            self._rel_thresh,
+            noise_prob=noise_p,
+            noise_alpha=self._noise_alpha if noise_p is not None else 0.0,
+        )
 
     def predict_with_candidates(self, sample_id: str, text: str, candidates: list[str]) -> Prediction:
-        logits = self.compute_logits(text)
+        logits, _ = self.compute_logits_and_noise(text)
         return _prediction_from_logits(sample_id, logits, self._labels, self._rel_thresh, candidates=candidates)
 
 
+def _looks_like_clean_prose(st: np.ndarray) -> bool:
+    """Zero-cost structural guard routing code, gibberish, hashes, and antspeak to Stage-2."""
+    # Indices from train/script_guard.py (valid for both 40-dim and 48-dim)
+    digit_ratio = float(st[27])
+    code_punct = float(st[29])
+    single_tok = float(st[33])
+    mixed_alnum = float(st[34])
+    max_run = float(st[35])
+    if code_punct >= 0.08 or digit_ratio >= 0.22 or single_tok >= 0.35 or mixed_alnum >= 0.30 or max_run >= 0.30:
+        return False
+    if len(st) >= 48:
+        latn_ratio = float(st[0] + st[1])
+        latn_vowel = float(st[40])
+        sym_in_word = float(st[46])
+        if sym_in_word >= 0.25:
+            return False
+        # Consonant-mash or vowel-starved Latin gibberish / acronyms / SKUs
+        if latn_ratio >= 0.50 and (latn_vowel < 0.16 or latn_vowel > 0.72):
+            return False
+    return True
+
+
 class LectCascadeAdapter(DetectorAdapter):
-    """Two-stage cascade: fast NumPy INT8 Stage-1 early-exit -> HybridNet Stage-2 refiner."""
+    """Two-stage orthogonal cascade: Stage-1 INT8 early-exit -> Stage-2 ByteCNN/Hybrid refiner."""
 
     supports_subset = True
 
     def __init__(
         self,
-        name: str = "lect_exp_d_cascade",
+        name: str = "lect_v2_cascade",
         stage1_npz: Path | None = None,
         stage2_ckpt: Path | None = None,
         config_json: Path | None = None,
         *,
         display_name: str | None = None,
-        default_s1_weight: float = 0.50,
+        default_s1_weight: float = 0.65,
+        default_noise_alpha: float = 0.55,
     ) -> None:
         self.name = name
         self.display_name = display_name or f"{name} (Stage1 INT8 -> Stage2)"
         self._s1 = LectHashInt8Adapter(name=f"{name}_s1", npz_path=stage1_npz)
         self._s2 = LectTorchAdapter(
             name=f"{name}_s2",
-            ckpt_path=stage2_ckpt or (PILOT_CKPT_DIR / "exp_c_hybrid.pt"),
+            ckpt_path=stage2_ckpt or (V2_CKPT_DIR / "v2_stage2_cnn.pt"),
         )
         self._config_json = config_json
-        self.tau: float = 0.70
-        self.margin: float = 0.50
+        self.tau: float = 0.85
+        self.margin: float = 0.70
         self.min_len: int = 12
         self.s1_weight: float = default_s1_weight
+        self.noise_alpha: float = default_noise_alpha
         self.total_calls: int = 0
         self.stage2_calls: int = 0
 
@@ -276,14 +360,15 @@ class LectCascadeAdapter(DetectorAdapter):
             self.margin = float(cfg.get("margin", self.margin))
             self.min_len = int(cfg.get("min_len", self.min_len))
             self.s1_weight = float(cfg.get("s1_weight", self.s1_weight))
+            self.noise_alpha = float(cfg.get("noise_alpha", self.noise_alpha))
         self.model_size_mb = round((self._s1.model_size_mb or 0.0) + (self._s2.model_size_mb or 0.0), 2)
 
     def supported_labels(self) -> set[str]:
         return self._s1.supported_labels()
 
-    def _route_logits(self, text: str) -> tuple[np.ndarray, float]:
+    def _route(self, text: str) -> tuple[np.ndarray, float, float | None]:
         self.total_calls += 1
-        logits1 = self._s1.compute_logits(text)
+        logits1, st_full = self._s1.compute_logits_with_struct(text)
         probs1 = _softmax_np(logits1)
         top2 = np.argpartition(-probs1, 2)[:2]
         if probs1[top2[0]] < probs1[top2[1]]:
@@ -296,52 +381,42 @@ class LectCascadeAdapter(DetectorAdapter):
             and p1 >= self.tau
             and (p1 - p2) >= self.margin
             and top1_lbl not in ("zxx_Zxxx", "und_Zyyy")
+            and _looks_like_clean_prose(st_full)
         ):
-            return logits1, self._s1._rel_thresh
+            return logits1, self._s1._rel_thresh, None
 
         self.stage2_calls += 1
-        logits2 = self._s2.compute_logits(text)
+        logits2, noise_p = self._s2.compute_logits_and_noise(text, st_full=st_full)
         blended = self.s1_weight * logits1 + (1.0 - self.s1_weight) * logits2
-        return blended, self._s2._rel_thresh
+        return blended, self._s2._rel_thresh, noise_p
 
     def predict_one(self, sample_id: str, text: str) -> Prediction:
-        logits, rel_th = self._route_logits(text)
-        return _prediction_from_logits(sample_id, logits, self._s1._labels, rel_th)
+        logits, rel_th, noise_p = self._route(text)
+        return _prediction_from_logits(
+            sample_id,
+            logits,
+            self._s1._labels,
+            rel_th,
+            noise_prob=noise_p,
+            noise_alpha=self.noise_alpha if noise_p is not None else 0.0,
+        )
 
     def predict_with_candidates(self, sample_id: str, text: str, candidates: list[str]) -> Prediction:
-        logits, rel_th = self._route_logits(text)
+        logits, rel_th, _ = self._route(text)
         return _prediction_from_logits(sample_id, logits, self._s1._labels, rel_th, candidates=candidates)
 
 
 def discover_pilot_adapters() -> list[DetectorAdapter]:
-    """Return LectBench adapters for any trained Pilot v1 checkpoints present on disk."""
+    """Return LectBench adapters for trained Pilot v1 and Scale v2 checkpoints present on disk."""
     out: list[DetectorAdapter] = []
+
+    # Phase 1 Pilot v1 checkpoints
     if (PILOT_CKPT_DIR / "exp_a_hashlinear_int8.npz").exists():
         out.append(LectHashInt8Adapter("lect_exp_a_int8", PILOT_CKPT_DIR / "exp_a_hashlinear_int8.npz"))
-    if (PILOT_CKPT_DIR / "exp_a_hashlinear.pt").exists():
-        out.append(
-            LectTorchAdapter(
-                "lect_exp_a_fp32",
-                PILOT_CKPT_DIR / "exp_a_hashlinear.pt",
-                "lect_exp_a_fp32 (HashLinear FP32, 112 langs)",
-            )
-        )
     if (PILOT_CKPT_DIR / "exp_b_bytecnn.pt").exists():
-        out.append(
-            LectTorchAdapter(
-                "lect_exp_b_cnn",
-                PILOT_CKPT_DIR / "exp_b_bytecnn.pt",
-                "lect_exp_b_cnn (Byte 1D-CNN, 112 langs)",
-            )
-        )
+        out.append(LectTorchAdapter("lect_exp_b_cnn", PILOT_CKPT_DIR / "exp_b_bytecnn.pt", "lect_exp_b_cnn (Byte 1D-CNN, 112 langs)"))
     if (PILOT_CKPT_DIR / "exp_c_hybrid.pt").exists():
-        out.append(
-            LectTorchAdapter(
-                "lect_exp_c_hybrid",
-                PILOT_CKPT_DIR / "exp_c_hybrid.pt",
-                "lect_exp_c_hybrid (Hybrid Hash+CNN, 112 langs)",
-            )
-        )
+        out.append(LectTorchAdapter("lect_exp_c_hybrid", PILOT_CKPT_DIR / "exp_c_hybrid.pt", "lect_exp_c_hybrid (Hybrid, 112 langs)"))
     if (PILOT_CKPT_DIR / "exp_a_hashlinear_int8.npz").exists() and (PILOT_CKPT_DIR / "exp_b_bytecnn.pt").exists():
         out.append(
             LectCascadeAdapter(
@@ -351,16 +426,27 @@ def discover_pilot_adapters() -> list[DetectorAdapter]:
                 config_json=None,
                 display_name="lect_exp_d_cascade_ab (INT8 -> ByteCNN)",
                 default_s1_weight=0.65,
+                default_noise_alpha=0.0,
             )
         )
-    if (PILOT_CKPT_DIR / "exp_a_hashlinear_int8.npz").exists() and (PILOT_CKPT_DIR / "exp_c_hybrid.pt").exists():
+
+    # Phase 2A Scale v2 checkpoints (122 classes)
+    s1_v2 = V2_CKPT_DIR / "v2_stage1_hash_int8.npz"
+    s2_v2 = V2_CKPT_DIR / "v2_stage2_cnn.pt"
+    if s1_v2.exists():
+        out.append(LectHashInt8Adapter("lect_v2_stage1_int8", s1_v2))
+    if s2_v2.exists():
+        out.append(LectTorchAdapter("lect_v2_stage2_cnn", s2_v2, "lect_v2_stage2_cnn (ByteCNN v2 DualHead, 122 langs)", noise_alpha=0.55))
+    if s1_v2.exists() and s2_v2.exists():
         out.append(
             LectCascadeAdapter(
-                "lect_exp_d_cascade",
-                PILOT_CKPT_DIR / "exp_a_hashlinear_int8.npz",
-                PILOT_CKPT_DIR / "exp_c_hybrid.pt",
-                PILOT_CKPT_DIR / "cascade_config.json",
-                display_name="lect_exp_d_cascade (INT8 -> Hybrid)",
+                "lect_v2_cascade",
+                s1_v2,
+                s2_v2,
+                config_json=V2_CKPT_DIR / "cascade_v2_config.json",
+                display_name="lect_v2_cascade (Stage1 INT8 -> Stage2 DualHead CNN, 122 langs)",
+                default_s1_weight=0.65,
+                default_noise_alpha=0.55,
             )
         )
     return out

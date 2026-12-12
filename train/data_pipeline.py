@@ -1,22 +1,13 @@
-"""Source-disjoint, decontaminated training corpus builder for lect (Phase 1 Pilot v1).
+"""Source-disjoint, decontaminated training corpus builder for lect (Phase 2A scale_v2).
 
 Streams bounded Parquet row-groups over HTTP Range directly from Hugging Face CDN
-so only ~3-10 MB per language is transferred instead of multi-GB full shards.
-
-Strict anti-contamination rules:
-- NEVER touches any LectBench source (FLORES+, CommonLID, WiLI-2018, UDHR, Tatoeba,
-  CHALIS, Bhasha-Abhijnaanam, Darija/Levantine Arabizi, HSK Pinyin, LinCE, curated).
-- Disjoint sources used:
-    1. `HPLT/HPLT2.0_cleaned` (93/95 native languages, Parquet row-group Range stream)
-    2. `HuggingFaceFW/fineweb-2` (for `lat_Latn` & `srp_Latn`, Parquet Range stream)
-    3. `Helsinki-NLP/opus-100` (84+ native languages, short conversational/parallel text)
-- Every single raw AND generated/augmented sample is filtered through the frozen
-  LectBench DecontamIndex (`bench/data/frozen/decontam_index.json.zst`).
-- Splits raw source lines into 96% train / 4% dev BEFORE any short-cropping,
-  romanization, or augmentation so train and dev are strictly source-line disjoint.
+across 95 native languages, applies script purity guards and frozen LectBench
+DecontamIndex filtering, then synthesizes multi-scale short crops, orthographic
+perturbations, 25 informal romanizations (incl. 14 South Asian languages),
+hard-negative loanword/code-switch mixes, and diverse zxx/und noise.
 
 Usage:
-    uv run --group bench --group train python -m train.data_pipeline --out train/data/pilot_v1
+    uv run --group bench --group train python -m train.data_pipeline --out train/data/scale_v2 --preset scale_v2
 """
 
 from __future__ import annotations
@@ -44,15 +35,16 @@ from train.augment import (
     generate_und_sample,
     generate_zxx_sample,
     inject_loanword_mix,
+    mix_code_switch,
     random_short_crop,
 )
 from train.romanize import ROMANIZE_SOURCE_MAP, romanize_sample
 from train.script_guard import LABEL_TO_ID, passes_native_purity
 
 BENCH_DECONTAM_PATH = Path(__file__).resolve().parents[1] / "bench" / "data" / "frozen" / "decontam_index.json.zst"
-RAW_CACHE_DIR = Path(__file__).resolve().parent / "data" / "raw_cache"
+RAW_CACHE_V2_DIR = Path(__file__).resolve().parent / "data" / "raw_cache_v2"
 
-# HPLT v2 macro-code aliases (verified against HPLT/HPLT2.0_cleaned root dirs; ara_Arab is direct)
+# HPLT v2 macro-code aliases (verified against HPLT/HPLT2.0_cleaned: est_Latn and ara_Arab are direct!)
 HPLT2_ALIAS: dict[str, str] = {
     "aze_Latn": "azj_Latn",
     "fas_Arab": "pes_Arab",
@@ -65,10 +57,21 @@ HPLT2_ALIAS: dict[str, str] = {
     "sqi_Latn": "als_Latn",
     "swa_Latn": "swh_Latn",
     "uzb_Latn": "uzn_Latn",
+}
+
+# FineWeb-2 fallback language codes (used for lat_Latn, srp_Latn, and low-yield HPLT2 languages)
+FINEWEB2_ALIAS: dict[str, str] = {
+    **HPLT2_ALIAS,
     "est_Latn": "ekk_Latn",
+    "ara_Arab": "arb_Arab",
+    "zho_Hans": "cmn_Hani",
+    "zho_Hant": "cmn_Hani",
+    "yue_Hant": "yue_Hani",
 }
 
 # Map native label -> (opus-100 config, side key inside `translation` struct)
+# NOTE: ind_Latn and msa_Latn intentionally omitted from opus-100 because subtitle
+# uploads frequently cross-label Indonesian and Malay; they use pure HPLT2 + FineWeb-2 instead.
 OPUS100_MAP: dict[str, tuple[str, str]] = {
     "afr_Latn": ("af-en", "af"), "amh_Ethi": ("am-en", "am"), "ara_Arab": ("ar-en", "ar"),
     "asm_Beng": ("as-en", "as"), "aze_Latn": ("az-en", "az"), "bel_Cyrl": ("be-en", "be"),
@@ -80,13 +83,13 @@ OPUS100_MAP: dict[str, tuple[str, str]] = {
     "fin_Latn": ("en-fi", "fi"), "fra_Latn": ("en-fr", "fr"), "gle_Latn": ("en-ga", "ga"),
     "glg_Latn": ("en-gl", "gl"), "guj_Gujr": ("en-gu", "gu"), "hau_Latn": ("en-ha", "ha"),
     "heb_Hebr": ("en-he", "he"), "hin_Deva": ("en-hi", "hi"), "hrv_Latn": ("en-hr", "hr"),
-    "hun_Latn": ("en-hu", "hu"), "hye_Armn": ("en-hy", "hy"), "ind_Latn": ("en-id", "id"),
+    "hun_Latn": ("en-hu", "hu"), "hye_Armn": ("en-hy", "hy"),
     "isl_Latn": ("en-is", "is"), "ita_Latn": ("en-it", "it"), "jpn_Jpan": ("en-ja", "ja"),
     "kat_Geor": ("en-ka", "ka"), "kaz_Cyrl": ("en-kk", "kk"), "khm_Khmr": ("en-km", "km"),
     "kan_Knda": ("en-kn", "kn"), "kor_Hang": ("en-ko", "ko"), "kur_Arab": ("en-ku", "ku"),
     "lit_Latn": ("en-lt", "lt"), "lav_Latn": ("en-lv", "lv"), "mkd_Cyrl": ("en-mk", "mk"),
     "mal_Mlym": ("en-ml", "ml"), "mon_Cyrl": ("en-mn", "mn"), "mar_Deva": ("en-mr", "mr"),
-    "msa_Latn": ("en-ms", "ms"), "mlt_Latn": ("en-mt", "mt"), "mya_Mymr": ("en-my", "my"),
+    "mlt_Latn": ("en-mt", "mt"), "mya_Mymr": ("en-my", "my"),
     "nob_Latn": ("en-nb", "nb"), "nep_Deva": ("en-ne", "ne"), "nld_Latn": ("en-nl", "nl"),
     "nno_Latn": ("en-nn", "nn"), "ori_Orya": ("en-or", "or"), "pan_Guru": ("en-pa", "pa"),
     "pol_Latn": ("en-pl", "pl"), "por_Latn": ("en-pt", "pt"), "ron_Latn": ("en-ro", "ro"),
@@ -104,10 +107,12 @@ PRIORITY_NATIVE: frozenset[str] = frozenset(
         "eng_Latn", "zho_Hans", "zho_Hant", "yue_Hant", "jpn_Jpan", "kor_Hang",
         "ind_Latn", "msa_Latn", "bos_Latn", "hrv_Latn", "srp_Latn", "srp_Cyrl",
         "nob_Latn", "nno_Latn", "dan_Latn", "swe_Latn", "spa_Latn", "por_Latn",
-        "fra_Latn", "deu_Latn", "rus_Cyrl", "ukr_Cyrl", "bul_Cyrl", "ara_Arab",
-        "fas_Arab", "hin_Deva", "urd_Arab", "ben_Beng", "tam_Taml", "tel_Telu",
+        "fra_Latn", "deu_Latn", "rus_Cyrl", "ukr_Cyrl", "bul_Cyrl", "mkd_Cyrl",
+        "ara_Arab", "fas_Arab", "hin_Deva", "urd_Arab", "ben_Beng", "tam_Taml",
+        "tel_Telu", "mar_Deva", "guj_Gujr", "kan_Knda", "mal_Mlym", "pan_Guru",
         "vie_Latn", "tur_Latn", "pol_Latn", "ces_Latn", "slk_Latn", "nld_Latn",
-        "ita_Latn", "ell_Grek", "tha_Thai", "tgl_Latn",
+        "ita_Latn", "ell_Grek", "tha_Thai", "tgl_Latn", "ron_Latn", "hun_Latn",
+        "fin_Latn", "est_Latn", "cat_Latn", "slv_Latn",
     }
 )
 
@@ -132,10 +137,10 @@ _SUB_NOISE_RE = re.compile(
 class HttpRangeFile(io.RawIOBase):
     """Minimal seekable HTTP Range file wrapper for zero-full-download Parquet reading."""
 
-    def __init__(self, url: str, timeout: int = 25) -> None:
+    def __init__(self, url: str, timeout: int = 30) -> None:
         self._timeout = timeout
         self._sess = requests.Session()
-        self._sess.headers.update({"User-Agent": "lect-trainer/0.1"})
+        self._sess.headers.update({"User-Agent": "lect-trainer/0.2"})
         head = self._sess.head(url, allow_redirects=True, timeout=timeout)
         head.raise_for_status()
         self.resolved_url = head.url
@@ -201,7 +206,7 @@ def _stream_opus100_parquet(
     label: str,
     target_count: int,
     *,
-    max_bytes: int = 18 * 1024 * 1024,
+    max_bytes: int = 45 * 1024 * 1024,
 ) -> list[str]:
     url = f"https://huggingface.co/datasets/Helsinki-NLP/opus-100/resolve/main/{cfg}/train-00000-of-00001.parquet"
     collected: list[str] = []
@@ -248,10 +253,11 @@ def _stream_web_parquet(
     *,
     score_col: str | None = "prob",
     min_score: float = 0.85,
-    max_bytes: int = 35 * 1024 * 1024,
+    max_bytes: int = 85 * 1024 * 1024,
+    seen: set[str] | None = None,
 ) -> list[str]:
     collected: list[str] = []
-    seen: set[str] = set()
+    seen_local = seen if seen is not None else set()
     try:
         f = HttpRangeFile(url)
     except requests.RequestException:
@@ -279,22 +285,22 @@ def _stream_web_parquet(
                 taken_doc = 0
                 for para in str(doc_text).splitlines():
                     para = _WS_RE.sub(" ", para).strip()
-                    if len(para) < 12:
+                    if len(para) < 10:
                         continue
                     if len(para) > 360:
-                        cut = para.rfind(" ", 200, 360)
+                        cut = para.rfind(" ", 180, 360)
                         para = para[: cut if cut > 0 else 320].strip()
                     if not passes_native_purity(para, label, strict_web=True):
                         continue
                     key = para[:120].casefold()
-                    if key in seen:
+                    if key in seen_local:
                         continue
-                    seen.add(key)
+                    seen_local.add(key)
                     collected.append(para)
                     taken_doc += 1
                     if len(collected) >= target_count:
                         return collected
-                    if taken_doc >= 4:
+                    if taken_doc >= 5:
                         break
     except (requests.RequestException, OSError, ValueError):
         pass
@@ -303,31 +309,28 @@ def _stream_web_parquet(
     return collected
 
 
-def _discover_hplt2_dirs(api: HfApi) -> dict[str, str]:
-    """Map base HPLT2 lang_Script -> first directory name in HPLT/HPLT2.0_cleaned."""
+def _discover_hplt2_dirs(api: HfApi) -> dict[str, list[str]]:
+    """Map base HPLT2 lang_Script -> sorted list of directory names in HPLT/HPLT2.0_cleaned."""
     root_dirs = sorted(
         x.path
         for x in api.list_repo_tree("HPLT/HPLT2.0_cleaned", repo_type="dataset")
         if "/" not in x.path and not x.path.startswith(".")
     )
-    mapping: dict[str, str] = {}
+    mapping: dict[str, list[str]] = {}
     for d in root_dirs:
-        # Either exact `xxx_Xxxx` or sharded `xxx_Xxxx_1`
         parts = d.split("_")
         if len(parts) >= 2:
             base = f"{parts[0]}_{parts[1]}"
-            if base not in mapping or d in (base, f"{base}_1"):
-                mapping[base] = d
+            mapping.setdefault(base, []).append(d)
     return mapping
 
 
-def _first_parquet_in_hplt(api: HfApi, dir_name: str) -> str | None:
+def _list_parquets_in_hplt(api: HfApi, dir_name: str, limit: int = 2) -> list[str]:
     try:
         items = list(api.list_repo_tree("HPLT/HPLT2.0_cleaned", path_in_repo=dir_name, repo_type="dataset"))
     except Exception:  # noqa: BLE001
-        return None
-    parquets = sorted(x.path for x in items if x.path.endswith(".parquet"))
-    return parquets[0] if parquets else None
+        return []
+    return sorted(x.path for x in items if x.path.endswith(".parquet"))[:limit]
 
 
 def _write_raw_cache(path: Path, rows: list[dict[str, str]]) -> None:
@@ -352,67 +355,76 @@ def _read_raw_cache(path: Path) -> list[dict[str, str]]:
 
 def fetch_native_language(
     label: str,
-    hplt_dirs: dict[str, str],
+    hplt_dirs: dict[str, list[str]],
     *,
+    cache_dir: Path,
     base_target: int,
     priority_target: int,
     force_refresh: bool = False,
 ) -> tuple[str, list[dict[str, str]]]:
-    cache_path = RAW_CACHE_DIR / f"{label}.jsonl.zst"
+    cache_path = cache_dir / f"{label}.jsonl.zst"
     target = priority_target if label in PRIORITY_NATIVE else base_target
     if cache_path.exists() and not force_refresh:
         cached = _read_raw_cache(cache_path)
-        if len(cached) >= int(target * 0.75):
+        if len(cached) >= int(target * 0.80):
             return label, cached
 
     rows: list[dict[str, str]] = []
-    spoken_target = int(target * 0.42)
+    seen_keys: set[str] = set()
+    spoken_target = int(target * 0.38)
 
-    # 1. Conversational / parallel short sentences from OPUS-100 on HF CDN
+    # 1. Conversational / parallel short sentences from OPUS-100 (excluding noisy id/ms pairs)
     if label in OPUS100_MAP:
         cfg, side = OPUS100_MAP[label]
         lines = _stream_opus100_parquet(cfg, side, label, spoken_target)
         for s in lines:
-            rows.append({"text": s, "src": "opus100"})
+            k = s[:120].casefold()
+            if k not in seen_keys:
+                seen_keys.add(k)
+                rows.append({"text": s, "src": "opus100"})
 
-    # 2. Web / prose sentences from HPLT2 or FineWeb-2 on HF CDN
-    web_needed = max(int(target * 0.55), target - len(rows))
-    min_sc = 0.90 if label in ("yue_Hant", "zho_Hant", "ind_Latn", "msa_Latn", "bos_Latn", "hrv_Latn", "nno_Latn", "nob_Latn") else 0.85
+    # 2. Clean web prose from HPLT2 (multi-shard capable)
+    min_sc = 0.92 if label in ("ind_Latn", "msa_Latn", "yue_Hant", "zho_Hant") else (
+        0.90 if label in ("bos_Latn", "hrv_Latn", "nno_Latn", "nob_Latn") else 0.85
+    )
 
-    if label in ("lat_Latn", "srp_Latn"):
-        fw_url = f"https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/resolve/main/data/{label}/train/000_00000.parquet"
-        fw_min = 0.80 if label == "lat_Latn" else 0.70
-        lines = _stream_web_parquet(fw_url, label, web_needed, score_col="language_score", min_score=fw_min)
-        for s in lines:
-            rows.append({"text": s, "src": "fineweb2"})
-    else:
+    if label not in ("lat_Latn", "srp_Latn"):
         hplt_key = HPLT2_ALIAS.get(label, label)
-        dir_name = hplt_dirs.get(hplt_key)
-        if dir_name:
+        dirs = hplt_dirs.get(hplt_key, [])
+        if dirs:
             api = HfApi()
-            pq_path = _first_parquet_in_hplt(api, dir_name)
-            if pq_path:
+            # Pull up to 2 shards across dirs if needed
+            pq_paths: list[str] = []
+            for d in dirs[:2]:
+                pq_paths.extend(_list_parquets_in_hplt(api, d, limit=2))
+                if len(pq_paths) >= 2:
+                    break
+            for pq_path in pq_paths[:2]:
+                need = target - len(rows)
+                if need <= 0:
+                    break
                 url = f"https://huggingface.co/datasets/HPLT/HPLT2.0_cleaned/resolve/main/{pq_path}"
-                lines = _stream_web_parquet(url, label, web_needed, score_col="prob", min_score=min_sc)
+                lines = _stream_web_parquet(url, label, need, score_col="prob", min_score=min_sc, seen=seen_keys)
                 for s in lines:
                     rows.append({"text": s, "src": "hplt2"})
 
-    # Local dedup
-    deduped: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for r in rows:
-        k = r["text"].casefold()
-        if k not in seen:
-            seen.add(k)
-            deduped.append(r)
+    # 3. FineWeb-2 fallback for lat_Latn, srp_Latn, or any low-yield HPLT2 language (e.g. mon_Cyrl)
+    if len(rows) < int(target * 0.85):
+        fw_code = FINEWEB2_ALIAS.get(label, label)
+        fw_url = f"https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/resolve/main/data/{fw_code}/train/000_00000.parquet"
+        fw_min = 0.72 if label in ("srp_Latn", "mon_Cyrl") else 0.82
+        need = target - len(rows)
+        lines = _stream_web_parquet(fw_url, label, need, score_col="language_score", min_score=fw_min, seen=seen_keys)
+        for s in lines:
+            rows.append({"text": s, "src": "fineweb2"})
 
-    _write_raw_cache(cache_path, deduped)
-    return label, deduped
+    _write_raw_cache(cache_path, rows)
+    return label, rows
 
 
 def _write_jsonl_zst(path: Path, records: list[dict[str, Any]]) -> dict[str, int]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    cctx = zstd.ZstdCompressor(level=5)
+    cctx = zstd.ZstdCompressor(level=4)
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as fh, cctx.stream_writer(fh, closefd=False) as comp:
         for rec in records:
@@ -421,21 +433,26 @@ def _write_jsonl_zst(path: Path, records: list[dict[str, Any]]) -> dict[str, int
     return {"count": len(records), "file_bytes": path.stat().st_size}
 
 
-def build_pilot_corpus(
+def build_corpus(
     out_dir: Path,
     *,
-    base_target: int = 12000,
-    priority_target: int = 18000,
-    romanized_target: int = 18000,
-    zxx_target: int = 36000,
-    und_target: int = 10000,
-    dev_ratio: float = 0.04,
+    cache_dir: Path = RAW_CACHE_V2_DIR,
+    base_target: int = 32000,
+    priority_target: int = 52000,
+    romanized_target: int = 28000,
+    zxx_target: int = 160000,
+    und_target: int = 36000,
+    dev_ratio: float = 0.025,
     workers: int = 10,
     seed: int = 20261212,
     force_refresh: bool = False,
 ) -> None:
     t0 = time.perf_counter()
-    print("[1/4] Discovering HPLT2 Parquet folders & streaming 95 native languages from HF CDN...", flush=True)
+    print(
+        f"[1/4] Streaming source-disjoint corpora for {len(V1_CORE_NATIVE_LABELS)} native languages "
+        f"(base={base_target:,}, priority={priority_target:,}, workers={workers})...",
+        flush=True,
+    )
     api = HfApi()
     hplt_dirs = _discover_hplt2_dirs(api)
     print(f"  Discovered {len(hplt_dirs)} HPLT2 language buckets in {time.perf_counter() - t0:.1f}s", flush=True)
@@ -447,6 +464,7 @@ def build_pilot_corpus(
                 fetch_native_language,
                 lbl,
                 hplt_dirs,
+                cache_dir=cache_dir,
                 base_target=base_target,
                 priority_target=priority_target,
                 force_refresh=force_refresh,
@@ -456,7 +474,7 @@ def build_pilot_corpus(
         for done, fut in enumerate(as_completed(futs), 1):
             lbl, rows = fut.result()
             raw_by_label[lbl] = rows
-            if done % 10 == 0 or done == len(V1_CORE_NATIVE_LABELS) or len(rows) < 3000:
+            if done % 10 == 0 or done == len(V1_CORE_NATIVE_LABELS) or len(rows) < 8000:
                 print(
                     f"  [{done:2d}/{len(V1_CORE_NATIVE_LABELS)}] {lbl:10s}: {len(rows):6,} lines ({time.perf_counter()-t0:.1f}s)",
                     flush=True,
@@ -488,7 +506,7 @@ def build_pilot_corpus(
                 continue
             clean_rows.append(r)
         rng.shuffle(clean_rows)
-        n_dev = max(20, int(len(clean_rows) * dev_ratio))
+        n_dev = max(40, min(1200, int(len(clean_rows) * dev_ratio)))
         dev_pool[lbl] = clean_rows[:n_dev]
         train_pool[lbl] = clean_rows[n_dev:]
 
@@ -498,24 +516,14 @@ def build_pilot_corpus(
         flush=True,
     )
 
-    print("[4/4] Generating multi-length, romanized, orthographic, mixed, and zxx/und splits...", flush=True)
-    train_foreign_pool = [
-        r["text"]
-        for lbl in ("eng_Latn", "fra_Latn", "deu_Latn", "spa_Latn", "ita_Latn", "jpn_Jpan")
-        for r in train_pool.get(lbl, [])[:400]
-    ]
-    dev_foreign_pool = [
-        r["text"]
-        for lbl in ("eng_Latn", "fra_Latn", "deu_Latn", "spa_Latn", "ita_Latn", "jpn_Jpan")
-        for r in dev_pool.get(lbl, [])[:100]
-    ]
-
+    print(f"[4/4] Building 122-class train & dev splits ({len(V1_CORE_ROMANIZED_LABELS)} romanized targets)...", flush=True)
+    t_gen = time.perf_counter()
     decontam_dropped_gen = 0
 
-    def _build_split(pool: dict[str, list[dict[str, str]]], foreign_pool: list[str], is_dev: bool) -> list[dict[str, Any]]:
+    def _build_split(pool: dict[str, list[dict[str, str]]], is_dev: bool) -> list[dict[str, Any]]:
         nonlocal decontam_dropped_gen
         records: list[dict[str, Any]] = []
-        scale = dev_ratio / (1.0 - dev_ratio) if is_dev else 1.0
+        scale = 0.025 if is_dev else 1.0
 
         def _maybe_add(text: str, label: str, src: str, kind: str) -> bool:
             nonlocal decontam_dropped_gen
@@ -528,37 +536,10 @@ def build_pilot_corpus(
             records.append({"text": s, "label": label, "y": LABEL_TO_ID[label], "src": src, "kind": kind})
             return True
 
-        # A. Native classes (clean + short crops + orthographic noise + loanword matrix mix)
-        for lbl in sorted(V1_CORE_NATIVE_LABELS):
-            rows = pool.get(lbl, [])
-            if not rows:
-                continue
-            ortho_prob = 0.14 if lbl in DIACRITIC_HEAVY_LATN else 0.07
-            for r in rows:
-                txt = r["text"]
-                src = r["src"]
-                records.append({"text": txt, "label": lbl, "y": LABEL_TO_ID[lbl], "src": src, "kind": "native"})
-
-                # Short crop (~22%) to hammer 1-10 and 11-25 char buckets
-                if len(txt) > 14 and rng.random() < 0.22:
-                    crop = random_short_crop(txt, rng, min_chars=3, max_chars=20)
-                    if crop and crop != txt and passes_native_purity(crop, lbl, strict_web=False):
-                        _maybe_add(crop, lbl, src, "short_crop")
-
-                # Orthographic noise (~7-14%) for T5 robustness
-                if len(txt) >= 10 and rng.random() < ortho_prob:
-                    aug = apply_orthography_aug(txt, lbl, rng)
-                    if aug and aug != txt:
-                        _maybe_add(aug, lbl, src, "ortho_aug")
-
-                # Loanword / foreign token injection (~4%) for T6 matrix-language robustness
-                if len(txt) >= 24 and rng.random() < 0.04:
-                    mixed = inject_loanword_mix(txt, foreign_pool, rng)
-                    if mixed != txt:
-                        _maybe_add(mixed, lbl, src, "loanword_mix")
-
-        # B. 15 Informal Romanizations (EMNLP 2025 stochastic multi-scheme forward transliteration)
-        rom_n = max(400, int(romanized_target * scale)) if is_dev else romanized_target
+        # Step 4A: Generate romanized samples first so we also have a clean romanized token pool
+        # for T6 hard-negative loanword injection into English/European matrix sentences!
+        rom_n = max(350, int(romanized_target * scale)) if is_dev else romanized_target
+        rom_samples_by_lang: dict[str, list[str]] = {}
         for rom_lbl in V1_CORE_ROMANIZED_LABELS:
             src_lbl = ROMANIZE_SOURCE_MAP[rom_lbl]
             src_rows = pool.get(src_lbl, [])
@@ -569,37 +550,114 @@ def build_pilot_corpus(
             added = 0
             attempts = 0
             max_attempts = rom_n * 3
+            rom_bucket: list[str] = []
             while added < rom_n and attempts < max_attempts:
                 attempts += 1
-                if spoken_rows and (not web_rows or rng.random() < 0.65):
+                if spoken_rows and (not web_rows or rng.random() < 0.62):
                     base_row = rng.choice(spoken_rows)
                 else:
                     base_row = rng.choice(web_rows or src_rows)
                 base_txt = base_row["text"]
                 if len(base_txt) > 140:
                     base_txt = random_short_crop(base_txt, rng, min_chars=12, max_chars=90)
-                elif rng.random() < 0.28 and len(base_txt) > 12:
+                elif rng.random() < 0.30 and len(base_txt) > 10:
                     base_txt = random_short_crop(base_txt, rng, min_chars=3, max_chars=16)
                 rom_txt = romanize_sample(base_txt, rom_lbl, rng)
                 if len(rom_txt) < 3 or not any(c.isalpha() for c in rom_txt):
                     continue
                 if _maybe_add(rom_txt, rom_lbl, f"rom_{base_row['src']}", "romanized"):
                     added += 1
+                    if len(rom_bucket) < 1500:
+                        rom_bucket.append(rom_txt)
+            rom_samples_by_lang[rom_lbl] = rom_bucket
 
-        # C. Special classes: zxx_Zxxx (code/logs/URLs/noise) & und_Zyyy (ambiguous ultra-short)
-        zxx_n = max(1200, int(zxx_target * scale)) if is_dev else zxx_target
+        # Build foreign + romanized loanword token pools (strictly train-only / dev-only)
+        foreign_pool = [
+            r["text"]
+            for lbl in ("eng_Latn", "fra_Latn", "deu_Latn", "spa_Latn", "ita_Latn", "jpn_Jpan")
+            for r in pool.get(lbl, [])[:500]
+        ]
+        rom_loan_pool = [
+            t
+            for rlbl in ("jpn_Latn", "zho_Latn", "kor_Latn", "ara_Latn", "hin_Latn", "rus_Latn")
+            for t in rom_samples_by_lang.get(rlbl, [])[:500]
+        ]
+        eng_pool = [r["text"] for r in pool.get("eng_Latn", [])[:3000]]
+        spa_pool = [r["text"] for r in pool.get("spa_Latn", [])[:2000]]
+        hin_rom_pool = rom_samples_by_lang.get("hin_Latn", [])
+
+        # Step 4B: Native classes + multi-scale short crops (1-10 & 11-25) + ortho + loanword hard negatives
+        for lbl in sorted(V1_CORE_NATIVE_LABELS):
+            rows = pool.get(lbl, [])
+            if not rows:
+                continue
+            ortho_prob = 0.15 if lbl in DIACRITIC_HEAVY_LATN else 0.07
+            loan_prob = 0.14 if lbl == "eng_Latn" else (0.07 if lbl in ("fra_Latn", "deu_Latn", "spa_Latn", "ita_Latn", "nld_Latn", "por_Latn") else 0.03)
+            for r in rows:
+                txt = r["text"]
+                src = r["src"]
+                records.append({"text": txt, "label": lbl, "y": LABEL_TO_ID[lbl], "src": src, "kind": "native"})
+
+                # Multi-scale short crops (~28%): half ultra-short (2-10 chars), half short (11-25 chars)
+                if len(txt) > 12 and rng.random() < 0.28:
+                    if rng.random() < 0.50:
+                        crop = random_short_crop(txt, rng, min_chars=2, max_chars=10)
+                    else:
+                        crop = random_short_crop(txt, rng, min_chars=11, max_chars=24)
+                    if crop and crop != txt and passes_native_purity(crop, lbl, strict_web=False):
+                        _maybe_add(crop, lbl, src, "short_crop")
+
+                # Orthographic noise for T5 robustness
+                if len(txt) >= 10 and rng.random() < ortho_prob:
+                    aug = apply_orthography_aug(txt, lbl, rng)
+                    if aug and aug != txt:
+                        _maybe_add(aug, lbl, src, "ortho_aug")
+
+                # Loanword / foreign / romanized-loanword injection for T6 matrix robustness
+                if len(txt) >= 14 and rng.random() < loan_prob:
+                    use_pool = rom_loan_pool if (lbl in ("eng_Latn", "fra_Latn", "deu_Latn", "spa_Latn") and rom_loan_pool and rng.random() < 0.65) else foreign_pool
+                    base_mat = random_short_crop(txt, rng, min_chars=14, max_chars=48) if (len(txt) > 55 and rng.random() < 0.45) else txt
+                    mixed = inject_loanword_mix(base_mat, use_pool, rng)
+                    if mixed != base_mat:
+                        _maybe_add(mixed, lbl, src, "loanword_mix")
+
+        # Step 4C: Synthetic Hinglish (`hin_Latn` <-> `eng_Latn`) & Spanglish (`spa_Latn` <-> `eng_Latn`) CS
+        cs_n = max(400, int(18000 * scale)) if is_dev else 18000
+        if hin_rom_pool and eng_pool:
+            for _ in range(cs_n):
+                h_txt = rng.choice(hin_rom_pool)
+                e_txt = rng.choice(eng_pool)
+                if rng.random() < 0.55:
+                    cs = mix_code_switch(h_txt, e_txt, rng)
+                    _maybe_add(cs, "hin_Latn", "synth_cs_hineng", "loanword_mix")
+                else:
+                    cs = mix_code_switch(e_txt, h_txt, rng)
+                    _maybe_add(cs, "eng_Latn", "synth_cs_enghin", "loanword_mix")
+        if spa_pool and eng_pool:
+            for _ in range(cs_n // 2):
+                s_txt = rng.choice(spa_pool)
+                e_txt = rng.choice(eng_pool)
+                if rng.random() < 0.50:
+                    cs = mix_code_switch(s_txt, e_txt, rng)
+                    _maybe_add(cs, "spa_Latn", "synth_cs_spaeng", "loanword_mix")
+                else:
+                    cs = mix_code_switch(e_txt, s_txt, rng)
+                    _maybe_add(cs, "eng_Latn", "synth_cs_engspa", "loanword_mix")
+
+        # Step 4D: Special classes zxx_Zxxx (code/logs/URLs/gibberish/SKU/regex/LaTeX) & und_Zyyy
+        zxx_n = max(2500, int(zxx_target * scale)) if is_dev else zxx_target
         for _ in range(zxx_n):
             _maybe_add(generate_zxx_sample(rng), "zxx_Zxxx", "procedural_zxx", "zxx")
 
-        und_n = max(400, int(und_target * scale)) if is_dev else und_target
+        und_n = max(600, int(und_target * scale)) if is_dev else und_target
         for _ in range(und_n):
             _maybe_add(generate_und_sample(rng), "und_Zyyy", "procedural_und", "und")
 
         rng.shuffle(records)
         return records
 
-    train_records = _build_split(train_pool, train_foreign_pool, is_dev=False)
-    dev_records = _build_split(dev_pool, dev_foreign_pool, is_dev=True)
+    train_records = _build_split(train_pool, is_dev=False)
+    dev_records = _build_split(dev_pool, is_dev=True)
 
     # Final leak guard: verify 0 normalized overlap >= 12 chars between train and dev
     dev_norms = {normalize_text(r["text"]) for r in dev_records if len(normalize_text(r["text"])) >= 12}
@@ -607,6 +665,7 @@ def build_pilot_corpus(
     train_records = [r for r in train_records if normalize_text(r["text"]) not in dev_norms]
     cross_dropped = before_train - len(train_records)
 
+    print(f"  Generated {len(train_records):,} train + {len(dev_records):,} dev in {time.perf_counter()-t_gen:.1f}s; writing Zstd JSONL...", flush=True)
     train_stats = _write_jsonl_zst(out_dir / "train.jsonl.zst", train_records)
     dev_stats = _write_jsonl_zst(out_dir / "dev.jsonl.zst", dev_records)
 
@@ -615,7 +674,7 @@ def build_pilot_corpus(
     kind_counts_train = Counter(r["kind"] for r in train_records)
 
     manifest = {
-        "name": "lect_pilot_v1",
+        "name": out_dir.name,
         "seed": seed,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
         "num_classes_present": len(label_counts_train),
@@ -634,30 +693,37 @@ def build_pilot_corpus(
     print(
         f"Done in {manifest['elapsed_sec']}s! Train: {train_stats['count']:,} ({train_stats['file_bytes']/1e6:.1f} MB) | "
         f"Dev: {dev_stats['count']:,} ({dev_stats['file_bytes']/1e6:.1f} MB) | "
-        f"Classes: {manifest['num_classes_present']}/112 | "
+        f"Classes: {manifest['num_classes_present']}/{len(LABEL_TO_ID)} | "
         f"Min class: {manifest['min_class_train']} | Decontam dropped: {decontam_dropped_raw + decontam_dropped_gen:,}",
         flush=True,
     )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build source-disjoint decontaminated Pilot v1 corpus.")
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "pilot_v1")
-    parser.add_argument("--base-target", type=int, default=12000)
-    parser.add_argument("--priority-target", type=int, default=18000)
-    parser.add_argument("--romanized-target", type=int, default=18000)
-    parser.add_argument("--zxx-target", type=int, default=36000)
-    parser.add_argument("--und-target", type=int, default=10000)
+    parser = argparse.ArgumentParser(description="Build source-disjoint decontaminated lect corpus.")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v2")
+    parser.add_argument("--preset", choices=["pilot", "scale_v2"], default="scale_v2")
+    parser.add_argument("--base-target", type=int, default=None)
+    parser.add_argument("--priority-target", type=int, default=None)
+    parser.add_argument("--romanized-target", type=int, default=None)
+    parser.add_argument("--zxx-target", type=int, default=None)
+    parser.add_argument("--und-target", type=int, default=None)
     parser.add_argument("--workers", type=int, default=10)
     parser.add_argument("--force-refresh", action="store_true")
     args = parser.parse_args()
-    build_pilot_corpus(
+
+    defaults = (
+        {"base_target": 12000, "priority_target": 18000, "romanized_target": 18000, "zxx_target": 36000, "und_target": 10000}
+        if args.preset == "pilot"
+        else {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 160000, "und_target": 36000}
+    )
+    build_corpus(
         args.out,
-        base_target=args.base_target,
-        priority_target=args.priority_target,
-        romanized_target=args.romanized_target,
-        zxx_target=args.zxx_target,
-        und_target=args.und_target,
+        base_target=args.base_target or defaults["base_target"],
+        priority_target=args.priority_target or defaults["priority_target"],
+        romanized_target=args.romanized_target or defaults["romanized_target"],
+        zxx_target=args.zxx_target or defaults["zxx_target"],
+        und_target=args.und_target or defaults["und_target"],
         workers=args.workers,
         force_refresh=args.force_refresh,
     )

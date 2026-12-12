@@ -1,14 +1,12 @@
-"""Candidate Phase 1 architectures for controlled ablation on RTX 4070 Super.
+"""Candidate architectures for Phase 1 ablations and Phase 2A scale-up.
 
 Models:
-- HashLinearNet (Exp A): Fast multi-granularity hashed n-gram EmbeddingBag + 40-dim
-  script/structural features + compact 1-hidden-layer SiLU head. Stage-1 candidate.
-- ByteCNNNet (Exp B): Pure lightweight multi-scale UTF-8 Byte 1D-CNN (k=3,5,7 +
-  residual dilated depthwise-separable conv + masked Mean/Max/Attention pooling) +
-  script/structural features (~530K params, ~1 MB FP16).
-- HybridNet (Exp C): Fuses HashLinear lexical branch + compact ByteCNN compositional
-  branch + script/structural branch with modality dropout & residual classifier.
-  Stage-2 high-accuracy specialist candidate.
+- HashLinearNet (Stage-1): Multi-granularity CRC32 hashed n-gram EmbeddingBag with
+  training-time hash feature dropout + dense script/structural vector + compact SiLU MLP.
+- ByteCNNNet (Stage-2): Multi-scale UTF-8 Byte 1D-CNN (k=3,5,7 + stacked residual
+  dilated depthwise-separable conv blocks + masked Mean/Max/Attention tri-pooling) +
+  optional dedicated binary Noise/OOD head (`noise_head`) for low-FPR T7 abstention.
+- HybridNet: Legacy joint fusion baseline kept for checkpoint backward compatibility.
 """
 
 from __future__ import annotations
@@ -21,10 +19,37 @@ from train.features import BYTE_PAD_ID, D_STRUCT, DEFAULT_NUM_BUCKETS
 from train.script_guard import NUM_CLASSES
 
 
-class _MaskedByteEncoder(nn.Module):
-    """Multi-scale UTF-8 Byte 1D-CNN with residual dilated dw-sep block & tri-pooling."""
+class _DilatedDwSepBlock(nn.Module):
+    def __init__(self, channels: int, *, kernel_size: int = 5, dilation: int = 2) -> None:
+        super().__init__()
+        pad = ((kernel_size - 1) * dilation) // 2
+        self.dw_conv = nn.Conv1d(
+            channels,
+            channels,
+            kernel_size=kernel_size,
+            padding=pad,
+            dilation=dilation,
+            groups=channels,
+        )
+        self.pw_conv = nn.Conv1d(channels, channels, kernel_size=1)
+        self.norm = nn.GroupNorm(8, channels)
 
-    def __init__(self, embed_dim: int = 48, branch_channels: int = 96, out_dim: int = 256) -> None:
+    def forward(self, h: torch.Tensor, mask_f: torch.Tensor) -> torch.Tensor:
+        res = self.pw_conv(F.silu(self.dw_conv(h)))
+        return F.silu(self.norm(h + res)) * mask_f
+
+
+class _MaskedByteEncoder(nn.Module):
+    """Multi-scale UTF-8 Byte 1D-CNN with stacked dilated dw-sep blocks & tri-pooling."""
+
+    def __init__(
+        self,
+        embed_dim: int = 48,
+        branch_channels: int = 96,
+        out_dim: int = 256,
+        *,
+        num_dilated_blocks: int = 1,
+    ) -> None:
         super().__init__()
         self.embed = nn.Embedding(257, embed_dim, padding_idx=BYTE_PAD_ID)
         self.conv3 = nn.Conv1d(embed_dim, branch_channels, kernel_size=3, padding=1)
@@ -34,10 +59,18 @@ class _MaskedByteEncoder(nn.Module):
         c_total = branch_channels * 3
         self.norm1 = nn.GroupNorm(8, c_total)
 
-        # Residual dilated depthwise-separable block (receptive field ~17 bytes)
-        self.dw_conv = nn.Conv1d(c_total, c_total, kernel_size=5, padding=4, dilation=2, groups=c_total)
-        self.pw_conv = nn.Conv1d(c_total, c_total, kernel_size=1)
-        self.norm2 = nn.GroupNorm(8, c_total)
+        self.num_dilated_blocks = num_dilated_blocks
+        if num_dilated_blocks == 1:
+            # Keep exact Pilot v1 parameter names for backward compatibility
+            self.dw_conv = nn.Conv1d(c_total, c_total, kernel_size=5, padding=4, dilation=2, groups=c_total)
+            self.pw_conv = nn.Conv1d(c_total, c_total, kernel_size=1)
+            self.norm2 = nn.GroupNorm(8, c_total)
+            self.blocks = nn.ModuleList()
+        else:
+            dilations = [2, 4, 8][:num_dilated_blocks]
+            self.blocks = nn.ModuleList(
+                [_DilatedDwSepBlock(c_total, kernel_size=5, dilation=d) for d in dilations]
+            )
 
         self.attn_score = nn.Conv1d(c_total, 1, kernel_size=1)
         self.proj = nn.Sequential(
@@ -47,68 +80,83 @@ class _MaskedByteEncoder(nn.Module):
         )
 
     def forward(self, byte_ids: torch.Tensor) -> torch.Tensor:
-        # byte_ids: [B, L] int64/long
-        mask = (byte_ids != BYTE_PAD_ID)  # [B, L] bool
-        # Ensure at least one valid token to avoid NaN on degenerate empty string
-        mask_f = mask.unsqueeze(1).to(dtype=self.embed.weight.dtype)  # [B, 1, L]
+        mask = byte_ids != BYTE_PAD_ID
+        mask_f = mask.unsqueeze(1).to(dtype=self.embed.weight.dtype)
 
-        x = self.embed(byte_ids).transpose(1, 2)  # [B, E, L]
+        x = self.embed(byte_ids).transpose(1, 2)
         h = torch.cat([self.conv3(x), self.conv5(x), self.conv7(x)], dim=1)
         h = F.silu(self.norm1(h)) * mask_f
 
-        res = self.pw_conv(F.silu(self.dw_conv(h)))
-        h = F.silu(self.norm2(h + res)) * mask_f
+        if self.num_dilated_blocks == 1:
+            res = self.pw_conv(F.silu(self.dw_conv(h)))
+            h = F.silu(self.norm2(h + res)) * mask_f
+        else:
+            for blk in self.blocks:
+                h = blk(h, mask_f)
 
-        # 1. Masked Mean Pool
-        lengths = mask_f.sum(dim=2).clamp(min=1.0)  # [B, 1]
-        mean_pool = h.sum(dim=2) / lengths  # [B, C]
+        lengths = mask_f.sum(dim=2).clamp(min=1.0)
+        mean_pool = h.sum(dim=2) / lengths
 
-        # 2. Masked Max Pool
         neg_inf = torch.finfo(h.dtype).min / 2
         h_masked = h.masked_fill(~mask.unsqueeze(1), neg_inf)
-        max_pool = h_masked.max(dim=2).values  # [B, C]
-        # Guard completely empty input
+        max_pool = h_masked.max(dim=2).values
         any_valid = mask.any(dim=1, keepdim=True)
         max_pool = torch.where(any_valid, max_pool, torch.zeros_like(max_pool))
 
-        # 3. Masked Attention Pool
-        scores = self.attn_score(h).squeeze(1)  # [B, L]
+        scores = self.attn_score(h).squeeze(1)
         scores = scores.masked_fill(~mask, -1e4)
-        attn_w = torch.softmax(scores, dim=1)  # [B, L]
+        attn_w = torch.softmax(scores, dim=1)
         attn_w = torch.where(any_valid, attn_w, torch.zeros_like(attn_w))
-        attn_pool = torch.bmm(h, attn_w.unsqueeze(2)).squeeze(2)  # [B, C]
+        attn_pool = torch.bmm(h, attn_w.unsqueeze(2)).squeeze(2)
 
         pooled = torch.cat([mean_pool, max_pool, attn_pool], dim=1)
         return self.proj(pooled)
 
 
 class HashLinearNet(nn.Module):
-    """Exp A: Fast hashed multi-granularity n-gram EmbeddingBag + structural MLP head."""
+    """Stage-1: Fast multi-granularity hashed n-gram EmbeddingBag + structural MLP head."""
 
     arch_name = "hash_linear"
 
     def __init__(
         self,
         num_buckets: int = DEFAULT_NUM_BUCKETS,
-        embed_dim: int = 96,
-        hidden_dim: int = 192,
+        embed_dim: int = 64,
+        hidden_dim: int = 256,
         num_classes: int = NUM_CLASSES,
-        dropout: float = 0.10,
+        struct_dim: int = D_STRUCT,
+        dropout: float = 0.12,
+        feat_drop: float = 0.08,
+        use_pad_bucket: bool = True,
     ) -> None:
         super().__init__()
         self.num_buckets = num_buckets
         self.embed_dim = embed_dim
         self.hidden_dim = hidden_dim
         self.num_classes = num_classes
+        self.struct_dim = struct_dim
+        self.feat_drop = feat_drop
+        self.use_pad_bucket = use_pad_bucket
 
-        self.emb = nn.EmbeddingBag(num_buckets, embed_dim, mode="mean", sparse=False)
-        nn.init.normal_(self.emb.weight, mean=0.0, std=0.02)
+        if use_pad_bucket:
+            self.emb = nn.EmbeddingBag(
+                num_buckets + 1,
+                embed_dim,
+                mode="mean",
+                sparse=False,
+                padding_idx=num_buckets,
+            )
+            nn.init.normal_(self.emb.weight[:-1], mean=0.0, std=0.02)
+            with torch.no_grad():
+                self.emb.weight[num_buckets].zero_()
+        else:
+            self.emb = nn.EmbeddingBag(num_buckets, embed_dim, mode="mean", sparse=False)
+            nn.init.normal_(self.emb.weight, mean=0.0, std=0.02)
 
-        self.in_norm = nn.LayerNorm(embed_dim + D_STRUCT)
-        self.fc1 = nn.Linear(embed_dim + D_STRUCT, hidden_dim)
+        self.in_norm = nn.LayerNorm(embed_dim + struct_dim)
+        self.fc1 = nn.Linear(embed_dim + struct_dim, hidden_dim)
         self.drop = nn.Dropout(dropout)
         self.fc2 = nn.Linear(hidden_dim, num_classes)
-        # Calibrated temperature buffer (fitted on dev set after training)
         self.register_buffer("temperature", torch.tensor(1.0))
 
     def forward(
@@ -118,35 +166,44 @@ class HashLinearNet(nn.Module):
         byte_ids: torch.Tensor,
         struct_feats: torch.Tensor,
     ) -> torch.Tensor:
-        del byte_ids  # unused in pure HashLinear
+        del byte_ids
+        if self.training and self.use_pad_bucket and self.feat_drop > 0.0 and hash_ids.numel() > 0:
+            # Bag-of-features dropout: randomly drop active n-grams so short/noisy text generalizes
+            drop_mask = torch.rand(hash_ids.shape, device=hash_ids.device) < self.feat_drop
+            hash_ids = torch.where(drop_mask, torch.full_like(hash_ids, self.num_buckets), hash_ids)
         h_emb = self.emb(hash_ids, hash_offsets)
         x = torch.cat([h_emb, struct_feats], dim=1)
         x = self.in_norm(x)
         x = self.drop(F.silu(self.fc1(x)))
         return self.fc2(x)
 
-    def config_dict(self) -> dict[str, int | float | str]:
+    def config_dict(self) -> dict[str, int | float | str | bool]:
         return {
             "arch": self.arch_name,
             "num_buckets": self.num_buckets,
             "embed_dim": self.embed_dim,
             "hidden_dim": self.hidden_dim,
             "num_classes": self.num_classes,
+            "struct_dim": self.struct_dim,
+            "use_pad_bucket": self.use_pad_bucket,
         }
 
 
 class ByteCNNNet(nn.Module):
-    """Exp B: Pure lightweight multi-scale UTF-8 Byte 1D-CNN + structural features."""
+    """Stage-2: Multi-scale UTF-8 Byte 1D-CNN + structural features + optional binary Noise/OOD head."""
 
     arch_name = "byte_cnn"
 
     def __init__(
         self,
-        byte_embed_dim: int = 48,
-        branch_channels: int = 96,
-        cnn_out_dim: int = 256,
-        hidden_dim: int = 256,
+        byte_embed_dim: int = 64,
+        branch_channels: int = 128,
+        cnn_out_dim: int = 320,
+        hidden_dim: int = 320,
         num_classes: int = NUM_CLASSES,
+        struct_dim: int = D_STRUCT,
+        num_dilated_blocks: int = 2,
+        has_noise_head: bool = True,
         dropout: float = 0.15,
     ) -> None:
         super().__init__()
@@ -155,17 +212,41 @@ class ByteCNNNet(nn.Module):
         self.cnn_out_dim = cnn_out_dim
         self.hidden_dim = hidden_dim
         self.num_classes = num_classes
+        self.struct_dim = struct_dim
+        self.num_dilated_blocks = num_dilated_blocks
+        self.has_noise_head = has_noise_head
 
-        self.encoder = _MaskedByteEncoder(byte_embed_dim, branch_channels, cnn_out_dim)
-        self.struct_proj = nn.Sequential(nn.Linear(D_STRUCT, 64), nn.SiLU())
-        self.head = nn.Sequential(
+        self.encoder = _MaskedByteEncoder(
+            byte_embed_dim,
+            branch_channels,
+            cnn_out_dim,
+            num_dilated_blocks=num_dilated_blocks,
+        )
+        self.struct_proj = nn.Sequential(nn.Linear(struct_dim, 64), nn.SiLU())
+        self.trunk = nn.Sequential(
             nn.LayerNorm(cnn_out_dim + 64),
             nn.Linear(cnn_out_dim + 64, hidden_dim),
             nn.SiLU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden_dim, num_classes),
         )
+        self.classifier = nn.Linear(hidden_dim, num_classes)
+        self.noise_head = nn.Linear(hidden_dim, 1) if has_noise_head else None
         self.register_buffer("temperature", torch.tensor(1.0))
+
+    def forward_with_aux(
+        self,
+        hash_ids: torch.Tensor,
+        hash_offsets: torch.Tensor,
+        byte_ids: torch.Tensor,
+        struct_feats: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del hash_ids, hash_offsets
+        h_cnn = self.encoder(byte_ids)
+        h_st = self.struct_proj(struct_feats)
+        feat = self.trunk(torch.cat([h_cnn, h_st], dim=1))
+        logits = self.classifier(feat)
+        noise_logit = self.noise_head(feat).squeeze(1) if self.noise_head is not None else None
+        return logits, noise_logit
 
     def forward(
         self,
@@ -174,12 +255,10 @@ class ByteCNNNet(nn.Module):
         byte_ids: torch.Tensor,
         struct_feats: torch.Tensor,
     ) -> torch.Tensor:
-        del hash_ids, hash_offsets
-        h_cnn = self.encoder(byte_ids)
-        h_st = self.struct_proj(struct_feats)
-        return self.head(torch.cat([h_cnn, h_st], dim=1))
+        logits, _ = self.forward_with_aux(hash_ids, hash_offsets, byte_ids, struct_feats)
+        return logits
 
-    def config_dict(self) -> dict[str, int | float | str]:
+    def config_dict(self) -> dict[str, int | float | str | bool]:
         return {
             "arch": self.arch_name,
             "byte_embed_dim": self.byte_embed_dim,
@@ -187,11 +266,14 @@ class ByteCNNNet(nn.Module):
             "cnn_out_dim": self.cnn_out_dim,
             "hidden_dim": self.hidden_dim,
             "num_classes": self.num_classes,
+            "struct_dim": self.struct_dim,
+            "num_dilated_blocks": self.num_dilated_blocks,
+            "has_noise_head": self.has_noise_head,
         }
 
 
 class HybridNet(nn.Module):
-    """Exp C: Multi-granularity Sparse N-gram + Byte 1D-CNN + Structural Fusion."""
+    """Joint sparse n-gram + Byte 1D-CNN fusion baseline."""
 
     arch_name = "hybrid"
 
@@ -204,6 +286,7 @@ class HybridNet(nn.Module):
         cnn_out_dim: int = 192,
         hidden_dim: int = 256,
         num_classes: int = NUM_CLASSES,
+        struct_dim: int = D_STRUCT,
         dropout: float = 0.15,
         modality_drop: float = 0.10,
     ) -> None:
@@ -215,14 +298,15 @@ class HybridNet(nn.Module):
         self.cnn_out_dim = cnn_out_dim
         self.hidden_dim = hidden_dim
         self.num_classes = num_classes
+        self.struct_dim = struct_dim
         self.modality_drop = modality_drop
 
         self.emb = nn.EmbeddingBag(num_buckets, hash_dim, mode="mean", sparse=False)
         nn.init.normal_(self.emb.weight, mean=0.0, std=0.02)
         self.hash_norm = nn.LayerNorm(hash_dim)
 
-        self.cnn = _MaskedByteEncoder(byte_embed_dim, branch_channels, cnn_out_dim)
-        self.struct_proj = nn.Sequential(nn.Linear(D_STRUCT, 64), nn.SiLU())
+        self.cnn = _MaskedByteEncoder(byte_embed_dim, branch_channels, cnn_out_dim, num_dilated_blocks=1)
+        self.struct_proj = nn.Sequential(nn.Linear(struct_dim, 64), nn.SiLU())
 
         fused_dim = hash_dim + cnn_out_dim + 64
         self.fuse_norm = nn.LayerNorm(fused_dim)
@@ -244,7 +328,6 @@ class HybridNet(nn.Module):
         h_cnn = self.cnn(byte_ids)
         h_st = self.struct_proj(struct_feats)
 
-        # Independent modality dropout during training forces genuine multi-branch utilization
         if self.training and self.modality_drop > 0.0:
             bsz = h_hash.size(0)
             r = torch.rand(bsz, 1, device=h_hash.device)
@@ -258,7 +341,7 @@ class HybridNet(nn.Module):
         h = self.res_norm(h + self.drop(F.silu(self.res_fc(h))))
         return self.classifier(h)
 
-    def config_dict(self) -> dict[str, int | float | str]:
+    def config_dict(self) -> dict[str, int | float | str | bool]:
         return {
             "arch": self.arch_name,
             "num_buckets": self.num_buckets,
@@ -268,17 +351,21 @@ class HybridNet(nn.Module):
             "cnn_out_dim": self.cnn_out_dim,
             "hidden_dim": self.hidden_dim,
             "num_classes": self.num_classes,
+            "struct_dim": self.struct_dim,
         }
 
 
-def build_model_from_config(cfg: dict[str, int | float | str]) -> nn.Module:
+def build_model_from_config(cfg: dict[str, int | float | str | bool]) -> nn.Module:
     arch = str(cfg["arch"])
+    struct_dim = int(cfg.get("struct_dim", 40))
     if arch == "hash_linear":
         return HashLinearNet(
             num_buckets=int(cfg["num_buckets"]),
             embed_dim=int(cfg["embed_dim"]),
             hidden_dim=int(cfg["hidden_dim"]),
             num_classes=int(cfg["num_classes"]),
+            struct_dim=struct_dim,
+            use_pad_bucket=bool(cfg.get("use_pad_bucket", False)),
         )
     if arch == "byte_cnn":
         return ByteCNNNet(
@@ -287,6 +374,9 @@ def build_model_from_config(cfg: dict[str, int | float | str]) -> nn.Module:
             cnn_out_dim=int(cfg["cnn_out_dim"]),
             hidden_dim=int(cfg["hidden_dim"]),
             num_classes=int(cfg["num_classes"]),
+            struct_dim=struct_dim,
+            num_dilated_blocks=int(cfg.get("num_dilated_blocks", 1)),
+            has_noise_head=bool(cfg.get("has_noise_head", False)),
         )
     if arch == "hybrid":
         return HybridNet(
@@ -297,5 +387,6 @@ def build_model_from_config(cfg: dict[str, int | float | str]) -> nn.Module:
             cnn_out_dim=int(cfg["cnn_out_dim"]),
             hidden_dim=int(cfg["hidden_dim"]),
             num_classes=int(cfg["num_classes"]),
+            struct_dim=struct_dim,
         )
     raise ValueError(f"Unknown architecture: {arch}")

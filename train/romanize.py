@@ -351,10 +351,37 @@ def _romanize_abjad(
     return _WS_RE.sub(" ", " ".join(words_out)).strip()
 
 
+_MKD_MAP: dict[str, tuple[str, ...]] = {
+    "а": ("a",), "б": ("b",), "в": ("v",), "г": ("g",), "д": ("d",),
+    "ѓ": ("gj", "g"), "е": ("e",), "ж": ("zh", "z"), "з": ("z",), "ѕ": ("dz",),
+    "и": ("i",), "ј": ("j",), "к": ("k",), "л": ("l",), "љ": ("lj",),
+    "м": ("m",), "н": ("n",), "њ": ("nj",), "о": ("o",), "п": ("p",),
+    "р": ("r",), "с": ("s",), "т": ("t",), "ќ": ("kj", "k"), "у": ("u",),
+    "ф": ("f",), "х": ("h", "kh"), "ц": ("c", "ts"), "ч": ("ch", "c"),
+    "џ": ("dzh", "dz"), "ш": ("sh", "s"),
+}
+
+
+def romanize_mkd(text: str, rng: random.Random) -> str:
+    return _romanize_table(text, _MKD_MAP, rng)
+
+
+_ARA_DARIJA_MAP: dict[str, tuple[str, ...]] = {
+    **{k: v for k, v in _ARA_NUM_MAP.items()},
+    "ش": ("ch", "sh"), "و": ("ou", "w", "o"), "ق": ("9", "q", "k"),
+    "ح": ("7",), "ع": ("3",), "خ": ("5", "kh"), "غ": ("gh",),
+    "ه": ("h", "8"), "أ": ("a", "2a"), "ج": ("j", "g"),
+}
+
+
 def romanize_ara(text: str, rng: random.Random) -> str:
-    use_arabizi = rng.random() < 0.70
-    tbl = _ARA_NUM_MAP if use_arabizi else _ARA_ALPHA_MAP
-    return _romanize_abjad(text, tbl, rng, short_vowels=("a", "i", "e", "o", "u"), al_prefix=True)
+    r = rng.random()
+    if r < 0.45:
+        return _romanize_abjad(text, _ARA_NUM_MAP, rng, short_vowels=("a", "i", "e", "o", "u"), al_prefix=True)
+    if r < 0.75:
+        # Darija / Maghrebi French-influenced Arabizi (more consonant clusters, ch/ou/9/7/3)
+        return _romanize_abjad(text, _ARA_DARIJA_MAP, rng, short_vowels=("a", "i", "e", "o"), al_prefix=True)
+    return _romanize_abjad(text, _ARA_ALPHA_MAP, rng, short_vowels=("a", "i", "e", "o", "u"), al_prefix=True)
 
 
 def romanize_fas(text: str, rng: random.Random) -> str:
@@ -548,20 +575,102 @@ def romanize_tam(text: str, rng: random.Random) -> str:
     return _WS_RE.sub(" ", "".join(out)).strip()
 
 
+_SIN_VOWELS = {
+    "අ": "a", "ආ": "aa", "ඇ": "ae", "ඈ": "ae", "ඉ": "i", "ඊ": "ee",
+    "උ": "u", "ඌ": "oo", "එ": "e", "ඒ": "e", "ඓ": "ai", "ඔ": "o", "ඕ": "o", "ඖ": "au",
+}
+_SIN_MATRAS = {
+    "ා": ("a", "aa"), "ැ": ("ae", "a"), "ෑ": ("ae", "aa"), "ි": ("i",),
+    "ී": ("ee", "i"), "ු": ("u",), "ූ": ("oo", "u"), "ෙ": ("e",),
+    "ේ": ("e",), "ෛ": ("ai",), "ො": ("o",), "ෝ": ("o", "oo"),
+    "ෞ": ("au", "ow"), "ං": ("ng", "n"), "ඃ": ("h",),
+}
+_SIN_CONS = {
+    "ක": "k", "ඛ": "kh", "ග": "g", "ඝ": "gh", "ඞ": "ng", "ඟ": "ng",
+    "ච": "ch", "ඡ": "chh", "ජ": "j", "ඣ": "jh", "ඤ": "ny",
+    "ට": "t", "ඨ": "th", "ඩ": "d", "ඪ": "dh", "ණ": "n", "ඬ": "nd",
+    "ත": "th", "ථ": "th", "ද": "d", "ධ": "dh", "න": "n", "ඳ": "nd",
+    "ප": "p", "ඵ": "ph", "බ": "b", "භ": "bh", "ම": "m", "ඹ": "mb",
+    "ය": "y", "ර": "r", "ල": "l", "ව": "w", "ශ": "sh", "ෂ": "sh",
+    "ස": "s", "හ": "h", "ළ": "l", "ෆ": "f",
+}
+
+
+def romanize_sin(text: str, rng: random.Random) -> str:
+    """Direct Sinhala abugida -> informal Singlish transliterator."""
+    use_v = rng.random() < 0.35
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in _SIN_VOWELS:
+            v = _SIN_VOWELS[ch]
+            out.append(v[0] if (len(v) == 2 and rng.random() < 0.5) else v)
+            i += 1
+        elif ch in _SIN_CONS:
+            c = _SIN_CONS[ch]
+            if c == "w" and use_v:
+                c = "v"
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt == "්":  # Al-lakuna (virama)
+                out.append(c)
+                i += 2
+            elif nxt in _SIN_MATRAS:
+                m_opts = _SIN_MATRAS[nxt]
+                m = m_opts[0] if len(m_opts) == 1 or rng.random() < 0.65 else rng.choice(m_opts)
+                out.append(c + m)
+                i += 2
+            else:
+                out.append(c + "a")
+                i += 1
+        elif ch in ("ං", "ඃ"):
+            out.append("n" if ch == "ං" else "h")
+            i += 1
+        elif ch.isspace():
+            out.append(" ")
+            i += 1
+        elif ch.isascii() and (ch.isalnum() or ch in "?!.,'-"):
+            out.append(ch.lower())
+            i += 1
+        else:
+            i += 1
+    return _WS_RE.sub(" ", "".join(out)).strip()
+
+
 _INDIC_SCHEMES = {
     "hin_Latn": sanscript.DEVANAGARI,
+    "mar_Latn": sanscript.DEVANAGARI,
+    "nep_Latn": sanscript.DEVANAGARI,
     "ben_Latn": sanscript.BENGALI,
+    "asm_Latn": sanscript.BENGALI,
     "tel_Latn": sanscript.TELUGU,
+    "guj_Latn": sanscript.GUJARATI,
+    "kan_Latn": sanscript.KANNADA,
+    "mal_Latn": sanscript.MALAYALAM,
+    "pan_Latn": sanscript.GURMUKHI,
+    "ori_Latn": sanscript.ORIYA,
 }
+
+_SCHWA_DROP_INDIC = frozenset(
+    {"hin_Latn", "ben_Latn", "mar_Latn", "nep_Latn", "guj_Latn", "pan_Latn", "ori_Latn", "asm_Latn"}
+)
+
+_MAL_CHILLU_TRANS = str.maketrans({"ൺ": "ണ്", "ൻ": "ന്", "ർ": "ര്", "ൽ": "ല്", "ൾ": "ള്", "ൿ": "ക്"})
+_ASM_TRANS = str.maketrans({"ৰ": "র", "ৱ": "ব"})
 
 
 def _romanize_indic(text: str, target_label: str, rng: random.Random) -> str:
     src_scheme = _INDIC_SCHEMES[target_label]
-    raw = sanscript.transliterate(text, src_scheme, sanscript.IAST)
+    clean_in = text
+    if target_label == "mal_Latn":
+        clean_in = clean_in.translate(_MAL_CHILLU_TRANS)
+    elif target_label == "asm_Latn":
+        clean_in = clean_in.translate(_ASM_TRANS)
+    raw = sanscript.transliterate(clean_in, src_scheme, sanscript.IAST)
 
     # Convert IAST diacritics to realistic informal keyboard Latin with natural variation
     s = raw.lower()
-    # Long vowels before stripping combining marks
     s = s.replace("ā", "aa" if rng.random() < 0.35 else "a")
     s = s.replace("ī", "ee" if rng.random() < 0.55 else "i")
     s = s.replace("ū", "oo" if rng.random() < 0.55 else "u")
@@ -569,13 +678,12 @@ def _romanize_indic(text: str, target_label: str, rng: random.Random) -> str:
     s = s.replace("ṛ", "ri").replace("ṝ", "ri")
     s = s.replace("ś", "sh" if rng.random() < 0.85 else "s")
     s = s.replace("ṣ", "sh" if rng.random() < 0.85 else "s")
-    s = s.replace("ṅ", "ng" if target_label == "tam_Latn" else "n")
-    s = s.replace("ñ", "ny" if target_label in ("tam_Latn", "tel_Latn") else "n")
+    s = s.replace("ṅ", "ng" if target_label in ("mal_Latn", "kan_Latn") else "n")
+    s = s.replace("ñ", "ny" if target_label in ("mal_Latn", "tel_Latn", "kan_Latn") else "n")
     s = s.replace("ḻ", "zh" if rng.random() < 0.65 else "l")
     s = s.replace("ṃ", "n" if rng.random() < 0.70 else "m")
     s = s.replace("ṁ", "n" if rng.random() < 0.70 else "m")
     s = s.replace("ḥ", "h")
-    # Strip remaining IAST under-dots/over-dots (ṭ->t, ḍ->d, ṇ->n, ḷ->l, ṟ->r, ṉ->n)
     nfd = unicodedata.normalize("NFD", s)
     s = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
 
@@ -586,15 +694,11 @@ def _romanize_indic(text: str, target_label: str, rng: random.Random) -> str:
         s = s.replace("v", "w")
     if rng.random() < 0.30:
         s = s.replace("ph", "f")
-    if target_label == "tam_Latn" and rng.random() < 0.45:
-        # Common Tamil intervocalic voicing in informal chat (p->b, t->d, k->g)
-        s = re.sub(r"(?<=[aeiou])t(?=[aeiou])", "d", s)
-        s = re.sub(r"(?<=[aeiou])k(?=[aeiou])", "g", s)
-    if target_label == "ben_Latn" and rng.random() < 0.55:
+    if target_label in ("ben_Latn", "ori_Latn", "asm_Latn") and rng.random() < 0.50:
         s = re.sub(r"(?<=[bcdfghjklmnpqrstvwxyz])a(?=[bcdfghjklmnpqrstvwxyz])", "o", s)
 
-    # Word-final schwa deletion (essential for natural Hindi/Bengali romanization)
-    if target_label in ("hin_Latn", "ben_Latn"):
+    # Word-final schwa deletion for Indo-Aryan languages
+    if target_label in _SCHWA_DROP_INDIC:
         words = []
         for w in s.split():
             if len(w) >= 4 and w.endswith("a") and not w.endswith(("aa", "ia", "ea", "oa", "ua", "ya")) and rng.random() < 0.80:
@@ -607,25 +711,35 @@ def _romanize_indic(text: str, target_label: str, rng: random.Random) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Unified Dispatch
+# Unified Dispatch (25 Romanized Targets)
 # ---------------------------------------------------------------------------
 
 ROMANIZE_SOURCE_MAP: dict[str, str] = {
     "zho_Latn": "zho_Hans",
     "jpn_Latn": "jpn_Jpan",
     "kor_Latn": "kor_Hang",
+    "tha_Latn": "tha_Thai",
     "hin_Latn": "hin_Deva",
     "urd_Latn": "urd_Arab",
     "ben_Latn": "ben_Beng",
     "tam_Latn": "tam_Taml",
     "tel_Latn": "tel_Telu",
+    "mar_Latn": "mar_Deva",
+    "guj_Latn": "guj_Gujr",
+    "kan_Latn": "kan_Knda",
+    "mal_Latn": "mal_Mlym",
+    "pan_Latn": "pan_Guru",
+    "nep_Latn": "nep_Deva",
+    "ori_Latn": "ori_Orya",
+    "asm_Latn": "asm_Beng",
+    "sin_Latn": "sin_Sinh",
     "ara_Latn": "ara_Arab",
+    "fas_Latn": "fas_Arab",
+    "ell_Latn": "ell_Grek",
     "rus_Latn": "rus_Cyrl",
     "ukr_Latn": "ukr_Cyrl",
-    "ell_Latn": "ell_Grek",
-    "fas_Latn": "fas_Arab",
-    "tha_Latn": "tha_Thai",
     "bul_Latn": "bul_Cyrl",
+    "mkd_Latn": "mkd_Cyrl",
 }
 
 
@@ -643,6 +757,8 @@ def romanize_sample(text: str, target_label: str, rng: random.Random) -> str:
         return romanize_ukr(text, rng)
     if target_label == "bul_Latn":
         return romanize_bul(text, rng)
+    if target_label == "mkd_Latn":
+        return romanize_mkd(text, rng)
     if target_label == "ara_Latn":
         return romanize_ara(text, rng)
     if target_label == "fas_Latn":
@@ -655,6 +771,8 @@ def romanize_sample(text: str, target_label: str, rng: random.Random) -> str:
         return romanize_tha(text, rng)
     if target_label == "tam_Latn":
         return romanize_tam(text, rng)
+    if target_label == "sin_Latn":
+        return romanize_sin(text, rng)
     if target_label in _INDIC_SCHEMES:
         return _romanize_indic(text, target_label, rng)
     raise ValueError(f"Unsupported romanization target: {target_label}")
