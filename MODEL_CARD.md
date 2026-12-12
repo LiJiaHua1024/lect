@@ -15,6 +15,8 @@ library_name: lect
 
 # `lect` Model Weights (`v0.1.0` / `lect_v2b`)
 
+Fast, accurate, lightweight language identification — from formal prose to every dia**lect**, socio**lect**, and idio**lect** others neg**lect**.
+
 Pretrained zero-copy `.lect` binary model bundles for the [`lect`](https://github.com/LiJiaHua1024/lect) language identification library.
 
 ## Files

@@ -1,6 +1,8 @@
 # lect
 
-Fast, accurate, zero-dependency language identification powered by a native Rust inference core — from long formal prose to short chat messages, code/noise abstention, and 25 informal keyboard romanizations (toneless pinyin, romaji, Hinglish, Arabizi, Cyrillic-to-Latin, and more).
+Fast, accurate, lightweight language identification — from formal prose to every dia**lect**, socio**lect**, and idio**lect** others neg**lect**.
+
+`lect` is a zero-dependency language identification library powered by a native Rust inference core, handling long formal prose, short chat messages, code/noise abstention, and 25 informal keyboard romanizations (toneless pinyin, romaji, Hinglish, Arabizi, Cyrillic-to-Latin, and more).
 
 ## Why `lect`?
 
