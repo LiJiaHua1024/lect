@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 crc32fast = "1.4"
 matrixmultiply = "0.3"
 memmap2 = "0.9"
-pyo3 = { version = "0.24", features = ["extension-module"] }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
