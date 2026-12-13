@@ -60,7 +60,7 @@ def resolve_model_path(
     raise FileNotFoundError(
         f"Could not find lect model bundle '{fname}'.\n"
         f"Searched:\n  - {searched}\n"
-        "Run `lect download`, pass auto_download=True, or set LECT_MODEL_PATH=/path/to/lect_v2b.lect."
+        "Run `lect download`, pass auto_download=True, or set LECT_MODEL_PATH=/path/to/lect_v02.lect."
     )
 
 

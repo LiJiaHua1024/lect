@@ -25,6 +25,7 @@ pub struct FeatureWorkspace {
     pub hash_ids: Vec<u32>,
     pub non_ascii_cps: Vec<u32>,
     pub bigrams: Vec<u64>,
+    pub byte_norm_buf: String,
     pub byte_ids: Vec<u16>,
 }
 
@@ -42,6 +43,7 @@ impl Default for FeatureWorkspace {
             hash_ids: Vec::with_capacity(DEFAULT_MAX_HASHES),
             non_ascii_cps: Vec::with_capacity(256),
             bigrams: Vec::with_capacity(512),
+            byte_norm_buf: String::with_capacity(256),
             byte_ids: Vec::with_capacity(256),
         }
     }
@@ -796,10 +798,76 @@ pub fn extract_struct_features(text: &str, ws: &mut FeatureWorkspace) -> ([f32; 
     (feats, total_chars)
 }
 
+/// Collapse single-character antspeak spacing for Stage-2 ByteCNN (bit-exact mirror of Python `normalize_bytes_text`).
+fn maybe_collapse_antspeak_bytes<'a>(text: &'a str, buf: &'a mut String) -> &'a [u8] {
+    let bytes = text.as_bytes();
+    let mut space_cnt = 0usize;
+    for &b in bytes {
+        if b == b' ' {
+            space_cnt += 1;
+            if space_cnt >= 3 {
+                break;
+            }
+        }
+    }
+    if space_cnt < 3 {
+        return bytes;
+    }
+
+    let mut check_n = 0usize;
+    let mut alpha_single = 0usize;
+    for tok in text.split(' ') {
+        if tok.is_empty() {
+            continue;
+        }
+        let mut chars = tok.chars();
+        if let Some(first) = chars.next()
+            && chars.next().is_none()
+        {
+            let cp = first as u32;
+            if cp >= 128 || (65..=90).contains(&cp) || (97..=122).contains(&cp) {
+                alpha_single += 1;
+            }
+        }
+        check_n += 1;
+        if check_n >= 48 {
+            break;
+        }
+    }
+    if check_n < 4 || alpha_single < 4 || (alpha_single as f64 / check_n as f64) < 0.65 {
+        return bytes;
+    }
+
+    buf.clear();
+    buf.reserve(text.len());
+    let mut i = 0usize;
+    let n = bytes.len();
+    while i < n {
+        if bytes[i] == b' ' {
+            let mut j = i + 1;
+            while j < n && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j - i >= 2 {
+                buf.push(' ');
+            }
+            i = j;
+        } else {
+            // Safe: ASCII space 0x20 never appears inside multi-byte UTF-8 continuation bytes
+            let start = i;
+            while i < n && bytes[i] != b' ' {
+                i += 1;
+            }
+            buf.push_str(&text[start..i]);
+        }
+    }
+    buf.as_bytes()
+}
+
 /// Extract unpadded variable-length UTF-8 byte IDs into `ws.byte_ids` (matching `LayerNorm` Stage-2).
 pub fn extract_var_byte_ids_into(text: &str, max_bytes: usize, ws: &mut FeatureWorkspace) {
     ws.byte_ids.clear();
-    let raw = text.as_bytes();
+    let raw = maybe_collapse_antspeak_bytes(text, &mut ws.byte_norm_buf);
     let n = raw.len();
     if n == 0 {
         ws.byte_ids.resize(8, BYTE_PAD_ID);

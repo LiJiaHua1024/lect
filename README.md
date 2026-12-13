@@ -19,8 +19,8 @@ Mainstream open-source LID libraries force an uncomfortable trade-off:
 
 `lect` uses a **two-stage orthogonal neural cascade** compiled into a zero-dependency Rust extension (`PyO3` + `memmap2` + runtime AVX2/FMA SIMD):
 
-- **Stage-1 (`HashLinear INT8`, 33.2 MB)**: Multi-granularity CRC32 hashed word/char/unigram features + 50-dim Unicode script & structural vector -> calibrated logits in **~19 µs** (short) / **~45 µs** (long). ~70% of clean prose exits immediately at Stage-1.
-- **Stage-2 (`LayerNorm Dual-Head ByteCNN`, 3.76 MB)**: Length-invariant multi-scale UTF-8 byte 1D-CNN (`k=3,5,7` + stacked dilated depthwise-separable blocks + tri-pooling) with a dedicated binary noise/OOD head, triggered only on short, ambiguous, noisy, or non-prose inputs.
+- **Stage-1 (`HashLinear INT8`, 33.2 MB)**: Multi-granularity CRC32 hashed word/char/unigram features + 50-dim Unicode script & structural vector -> calibrated logits in **~12 µs** (short) / **~30 µs** (long). ~72% of clean prose exits immediately at Stage-1.
+- **Stage-2 (`LayerNorm Dual-Head ByteCNN`, 3.76 MB)**: Length-invariant multi-scale UTF-8 byte 1D-CNN (`k=3,5,7` + stacked dilated depthwise-separable blocks + tri-pooling + antspeak auto-collapse) with a dedicated binary noise/OOD head, triggered only on short, ambiguous, noisy, or non-prose inputs.
 
 | Footprint (`lect` default cascade) | Value |
 | :--- | :--- |
@@ -28,8 +28,8 @@ Mainstream open-source LID libraries force an uncomfortable trade-off:
 | Wheel size (`cp310-abi3`, Python ≥ 3.10) | **~350–410 KB** |
 | Model bundle on disk | **36.98 MB** (`33.24 MB` fast Stage-1-only variant) |
 | Net RAM (`mmap` zero-copy) | **31.7 MB** (`27.0 MB` fast mode) |
-| Cold load time | **5.4 ms** |
-| Single-thread latency (short / long P50) | **24.4 µs / 48.6 µs** (`19.5 / 44.8 µs` fast mode) |
+| Cold load time | **6.2 ms** (`5.6 ms` fast mode) |
+| Single-thread latency (short / long P50) | **14.6 µs / 34.1 µs** (`12.3 / 30.2 µs` fast mode) |
 | Supported classes | **122** (95 native + 25 informal romanizations + `zxx`/`und`) |
 
 ## Installation
@@ -40,7 +40,7 @@ pip install lect
 uv add lect
 ```
 
-On first use, `lect` automatically downloads the SHA-256 verified `lect_v2b.lect` bundle (36.98 MB) into `~/.cache/lect/` from Hugging Face (with automatic fallback to GitHub Releases). For Docker images or offline environments:
+On first use, `lect` automatically downloads the SHA-256 verified `lect_v02.lect` bundle (36.98 MB) into `~/.cache/lect/` from Hugging Face (with automatic fallback to GitHub Releases). For Docker images or offline environments:
 
 ```bash
 lect download                    # pre-download default cascade bundle (36.98 MB)
@@ -48,7 +48,7 @@ lect download --variant fast     # optional slim Stage-1-only bundle (33.24 MB)
 ```
 
 Custom mirrors and offline paths are supported via environment variables:
-- `LECT_MODEL_PATH=/path/to/lect_v2b.lect` — load a local bundle with zero network access
+- `LECT_MODEL_PATH=/path/to/lect_v02.lect` — load a local bundle with zero network access
 - `LECT_CACHE_DIR=/path/to/cache` — override default `~/.cache/lect`
 - `HF_ENDPOINT=https://hf-mirror.com` — use a custom Hugging Face mirror
 - `LECT_MIRROR_URLS=https://mirror.internal/lect` — comma-separated custom mirror URLs
@@ -85,7 +85,7 @@ top3 = lect.detect_top_k("Guten Morgen, wie geht es dir?", k=3)
 # High-throughput batch inference (releases Python GIL inside Rust)
 results = lect.detect_batch(["hello world", "chotto matte kudasai", "kevin71@hotmail.com"])
 
-# Ultra-fast Stage-1-only mode (~19 us P50)
+# Ultra-fast Stage-1-only mode (~12 us P50)
 fast_res = lect.detect("Bonjour tout le monde", mode="fast")
 ```
 
@@ -124,8 +124,8 @@ Evaluated in isolated single-thread CPU subprocesses across 8 tracks (42 subtrac
 | `openlid_v3` | 195 | 98.8% / 98.6% | 83.2% / 83.8% | 87.6% / 85.3% | 57.8% | 0.071 |
 | `glotlid_v4` | 2401 | **98.9%** / 98.7% | 88.5% / 89.3% | 93.0% / 90.2% | 69.9% | 0.020 |
 | `py3langid` | 140 | 98.5% / 98.1% | 87.5% / 87.3% | 91.0% / 89.3% | 66.9% | 0.091 |
-| `lect` (`fast`) | 122 | 98.8% / 98.7% | 90.6% / 91.5% | 93.9% / 93.1% | 80.2% | **0.010** |
-| **`lect` (`auto`)** | **122** | **98.9% / 98.8%** | **92.5% / 92.5%** | 94.2% / 93.4% | 81.0% | **0.013** |
+| `lect` (`fast`) | 122 | 98.8% / 98.6% | 90.7% / 91.2% | 94.3% / 93.5% | 79.7% | **0.020** |
+| **`lect` (`auto`)** | **122** | **98.9% / 98.7%** | **91.0% / 92.3%** | 94.6% / 94.0% | 81.0% | **0.020** |
 
 ### 2. Romanization, Orthography, Code-Switching, Noise & Priors
 
@@ -137,8 +137,8 @@ Evaluated in isolated single-thread CPU subprocesses across 8 tracks (42 subtrac
 | `openlid_v3` | 1.3% [1.0%] | 66.5% | 60.3% | 0.531 | 16.7% | 64.8% |
 | `glotlid_v4` | 49.1% [59.2%] | 78.1% | 76.8% | 0.780 | 47.7% | 81.6% |
 | `py3langid` | 0.0% [0.0%] | 68.0% | 61.0% | 0.900 | 70.0% | 73.0% |
-| `lect` (`fast`) | **56.5% [61.5%]** | 88.3% | 82.2% | 0.914 | 78.9% | 90.2% |
-| **`lect` (`auto`)** | 55.9% [60.3%] | **88.8%** | **87.4%** | **0.961** | **94.6%** | **91.0%** |
+| `lect` (`fast`) | 59.2% [62.4%] | 89.1% | 88.9% | 0.934 | 89.4% | 89.4% |
+| **`lect` (`auto`)** | **59.7% [63.3%]** | **89.5%** | **92.0%** | **0.969** | **94.9%** | **90.4%** |
 
 ### 3. Single-Thread CPU Footprint
 
@@ -150,13 +150,13 @@ Evaluated in isolated single-thread CPU subprocesses across 8 tracks (42 subtrac
 | `openlid_v3` | 1,175.47 | 1,223.9 | 73.0 / 112.6 | 358.6 / 497.7 |
 | `glotlid_v4` | 744.94 | 761.3 | 158.7 / 242.0 | 340.8 / 489.4 |
 | `py3langid` | 4.37 | 73.1 | 66.2 / 90.4 | 217.4 / 339.2 |
-| **`lect` (`fast`)** | **33.24** | **27.0** | **19.5 / 29.8** | **44.8 / 64.0** |
-| **`lect` (`auto`)** | **36.98** | **31.7** | **24.4 / 509.6** | **48.6 / 2,471.4** |
+| **`lect` (`fast`)** | **33.24** | **27.0** | **12.3 / 16.9** | **30.2 / 41.3** |
+| **`lect` (`auto`)** | **36.98** | **31.7** | **14.6 / 400.1** | **34.1 / 2,012.1** |
 
-![Accuracy vs. Length](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/phase3_length_full.png)
-![Noise Abstention Partial ROC](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/phase3_roc_full.png)
+![Accuracy vs. Length](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/v02_length_full.png)
+![Noise Abstention Partial ROC](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/v02_roc_full.png)
 
-> **Known trade-offs**: On closed 54-language native short text (11–60 chars), 60-language `eldc` leads by 1.4–2.2 pp (at the cost of zero romanization support and 10.6% noise recall @ 1% FPR). On short 2–3 word English sentences containing East Asian loanwords (`eat ramen`), `lect` scores 72.3% (matching `glotlid_v4`, trailing romanization-blind `fasttext`). Full per-subtrack numbers live in [bench/reports/phase3_full.md](bench/reports/phase3_full.md).
+> **Known trade-offs**: On closed 54-language native short text (11–60 chars), 60-language `eldc` leads by 1.2–1.8 pp (at the cost of zero romanization support and 10.6% noise recall @ 1% FPR). On T4 covered 25 romanized languages, `lect v0.2` reaches 85.2% Macro-F1 (83.4% Acc), trailing 745 MB `glotlid_v4` on some low-resource South Asian romanized dialects while covering East/SE Asian and Cyrillic romanizations that `glotlid_v4` omits. Full per-subtrack numbers live in [bench/reports/v02_full.md](bench/reports/v02_full.md).
 
 ## Development
 

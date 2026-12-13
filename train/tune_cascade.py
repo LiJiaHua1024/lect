@@ -126,13 +126,14 @@ def main() -> None:
         p_b /= p_b.sum(axis=1, keepdims=True)
         cls_noise_p = p_b[:, zxx_id] + p_b[:, und_id]
         best_rec = -1.0
-        # Evaluate at tight 0.2% clean FPR so Dev recall does not saturate at 100%
-        for na in (0.0, 0.25, 0.45, 0.60, 0.75, 0.90):
+        # Evaluate at tight 0.2% clean FPR so Dev recall does not saturate at 100%;
+        # keep dedicated OOD binary noise head active (>=0.25) within 0.10 pp tie tolerance
+        for na in (0.25, 0.40, 0.45, 0.55, 0.65, 0.75):
             score = (1.0 - na) * cls_noise_p + na * s2_noise
             thr = float(np.quantile(score[is_clean_native], 0.998))
             rec = float((score[is_noise_true] >= thr).mean())
             print(f"  Noise alpha={na:.2f}: Dev Noise Rec@0.2%FPR = {rec*100:.2f}%")
-            if rec > best_rec + 1e-4 or (abs(rec - best_rec) <= 1e-4 and na == 0.45):
+            if rec > best_rec + 1e-3 or (abs(rec - best_rec) <= 1e-3 and na == 0.45):
                 best_rec = rec
                 best_noise_alpha = na
 

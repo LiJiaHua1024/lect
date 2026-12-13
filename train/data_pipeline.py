@@ -43,6 +43,32 @@ from train.script_guard import LABEL_TO_ID, passes_native_purity
 
 BENCH_DECONTAM_PATH = Path(__file__).resolve().parents[1] / "bench" / "data" / "frozen" / "decontam_index.json.zst"
 RAW_CACHE_V2_DIR = Path(__file__).resolve().parent / "data" / "raw_cache_v2"
+RAW_CACHE_V3_DIR = Path(__file__).resolve().parent / "data" / "raw_cache_v3"
+
+# High-confusion close-cousin labels requiring stricter HPLT2 probability guard (>=0.92)
+HIGH_PURITY_COUSINS: frozenset[str] = frozenset(
+    {
+        "ind_Latn", "msa_Latn", "yue_Hant", "zho_Hant", "bos_Latn", "hrv_Latn", "srp_Latn",
+        "nno_Latn", "nob_Latn", "dan_Latn", "ukr_Cyrl", "bel_Cyrl", "mkd_Cyrl", "glg_Latn",
+        "cat_Latn", "afr_Latn", "asm_Beng", "kur_Arab", "slk_Latn", "ces_Latn",
+    }
+)
+
+# All 48 close-cousin classes adjudicated by Gemini Task A; exclude raw unverified hard_mined_v2b on these
+COUSIN_EXCLUDE_RAW_HARD: frozenset[str] = frozenset(
+    {
+        "nld_Latn", "afr_Latn", "deu_Latn", "nob_Latn", "nno_Latn", "dan_Latn", "swe_Latn", "isl_Latn",
+        "spa_Latn", "por_Latn", "cat_Latn", "glg_Latn", "ita_Latn",
+        "bos_Latn", "hrv_Latn", "srp_Latn", "slv_Latn", "ces_Latn", "slk_Latn", "pol_Latn",
+        "rus_Cyrl", "ukr_Cyrl", "bel_Cyrl", "bul_Cyrl", "mkd_Cyrl", "srp_Cyrl",
+        "ind_Latn", "msa_Latn", "tgl_Latn", "tur_Latn", "aze_Latn", "uzb_Latn",
+        "lav_Latn", "lit_Latn", "est_Latn", "fin_Latn", "xho_Latn", "zul_Latn",
+        "ara_Arab", "fas_Arab", "urd_Arab", "kur_Arab", "hin_Deva", "mar_Deva", "nep_Deva",
+        "ben_Beng", "asm_Beng", "zho_Hans", "zho_Hant", "yue_Hant",
+    }
+)
+
+_PUNCT_STRIP_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
 
 # HPLT v2 macro-code aliases (verified against HPLT/HPLT2.0_cleaned: est_Latn and ara_Arab are direct!)
 HPLT2_ALIAS: dict[str, str] = {
@@ -377,8 +403,10 @@ def fetch_native_language(
     seen_keys: set[str] = set()
     spoken_target = int(target * 0.38)
 
-    # 1. Conversational / parallel short sentences from OPUS-100 (excluding noisy id/ms pairs)
-    if label in OPUS100_MAP:
+    # 1. Conversational / parallel short sentences from OPUS-100
+    # Exclude pairs with severe OpenSubtitles/KDE cross-labeling identified by Gemini Task A audit
+    opus_skip = {"bos_Latn", "nno_Latn", "ukr_Cyrl", "glg_Latn"}
+    if label in OPUS100_MAP and label not in opus_skip:
         cfg, side = OPUS100_MAP[label]
         lines = _stream_opus100_parquet(cfg, side, label, spoken_target)
         for s in lines:
@@ -399,22 +427,20 @@ def fetch_native_language(
                 rows.append({"text": s, "src": f"fineweb2_{dcode}"})
 
     # 2. Clean web prose from HPLT2 (multi-shard capable)
-    min_sc = 0.92 if label in ("ind_Latn", "msa_Latn", "yue_Hant", "zho_Hant") else (
-        0.90 if label in ("bos_Latn", "hrv_Latn", "nno_Latn", "nob_Latn") else 0.85
-    )
+    min_sc = 0.92 if label in HIGH_PURITY_COUSINS else 0.86
 
     if label not in ("lat_Latn", "srp_Latn"):
         hplt_key = HPLT2_ALIAS.get(label, label)
         dirs = hplt_dirs.get(hplt_key, [])
         if dirs:
             api = HfApi()
-            # Pull up to 2 shards across dirs if needed
+            # Pull up to 3 shards across dirs if needed
             pq_paths: list[str] = []
-            for d in dirs[:2]:
-                pq_paths.extend(_list_parquets_in_hplt(api, d, limit=2))
-                if len(pq_paths) >= 2:
+            for d in dirs[:3]:
+                pq_paths.extend(_list_parquets_in_hplt(api, d, limit=3))
+                if len(pq_paths) >= 3:
                     break
-            for pq_path in pq_paths[:2]:
+            for pq_path in pq_paths[:3]:
                 need = target - len(rows)
                 if need <= 0:
                     break
@@ -448,6 +474,31 @@ def _write_jsonl_zst(path: Path, records: list[dict[str, Any]]) -> dict[str, int
     return {"count": len(records), "file_bytes": path.stat().st_size}
 
 
+def _load_jsonl_zst(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if not path.exists():
+        return rows
+    dctx = zstd.ZstdDecompressor()
+    with path.open("rb") as fh, dctx.stream_reader(fh) as reader:
+        for line in io.TextIOWrapper(reader, encoding="utf-8"):
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def _rom_colloquial_jitter(text: str, rng: random.Random) -> str:
+    """Apply light realistic phone-keyboard spelling jitter to a colloquial romanization."""
+    s = _PUNCT_STRIP_RE.sub("", text).strip().lower()
+    if len(s) < 6:
+        return s
+    # Mild vowel/double-letter variation common on WhatsApp keyboards
+    if rng.random() < 0.5:
+        s = re.sub(r"([aeiou])\1+", r"\1", s)
+    else:
+        s = re.sub(r"\b(aa|ee|oo)", lambda m: m.group(1)[0], s)
+    return " ".join(s.split())
+
+
 def build_corpus(
     out_dir: Path,
     *,
@@ -457,12 +508,16 @@ def build_corpus(
     romanized_target: int = 28000,
     zxx_target: int = 200000,
     und_target: int = 36000,
+    short_crop_prob: float = 0.28,
     dev_ratio: float = 0.025,
     workers: int = 10,
     seed: int = 20261212,
     force_refresh: bool = False,
     refresh_labels: set[str] | None = None,
     hard_mined_path: Path | None = None,
+    hard_cap_ratio: float = 1.0,
+    exclude_cousin_hard: bool = False,
+    gemini_dir: Path | None = None,
 ) -> None:
     t0 = time.perf_counter()
     refresh_set = refresh_labels or set()
@@ -538,6 +593,43 @@ def build_corpus(
     t_gen = time.perf_counter()
     decontam_dropped_gen = 0
 
+    # Pre-split Gemini curated datasets strictly 92% train / 8% dev BEFORE generating any multi-scale views
+    gemini_a_train: list[dict[str, Any]] = []
+    gemini_a_dev: list[dict[str, Any]] = []
+    gemini_b_train: list[dict[str, Any]] = []
+    gemini_b_dev: list[dict[str, Any]] = []
+    gemini_c_train: list[dict[str, Any]] = []
+    gemini_c_dev: list[dict[str, Any]] = []
+    gemini_rom_covered: set[str] = set()
+
+    if gemini_dir is not None and gemini_dir.exists():
+        def _split_gemini(rows: list[dict[str, Any]], dev_frac: float = 0.08) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            by_l: dict[str, list[dict[str, Any]]] = {}
+            for r in rows:
+                if r.get("label") in LABEL_TO_ID and r.get("text", "").strip():
+                    by_l.setdefault(r["label"], []).append(r)
+            tr_out: list[dict[str, Any]] = []
+            dv_out: list[dict[str, Any]] = []
+            for lbl_k in sorted(by_l):
+                bucket = by_l[lbl_k]
+                rng.shuffle(bucket)
+                n_dv = max(4, int(len(bucket) * dev_frac)) if len(bucket) >= 40 else 0
+                dv_out.extend(bucket[:n_dv])
+                tr_out.extend(bucket[n_dv:])
+            return tr_out, dv_out
+
+        gemini_a_train, gemini_a_dev = _split_gemini(_load_jsonl_zst(gemini_dir / "task_a_adjudicated.jsonl.zst"))
+        gemini_b_train, gemini_b_dev = _split_gemini(_load_jsonl_zst(gemini_dir / "task_b_romanized.jsonl.zst"))
+        gemini_c_train, gemini_c_dev = _split_gemini(_load_jsonl_zst(gemini_dir / "task_c_mixed.jsonl.zst"))
+        gemini_rom_covered = {r["label"] for r in gemini_b_train}
+        print(
+            f"  Loaded Gemini gold sets from {gemini_dir.name}: "
+            f"A={len(gemini_a_train)}/{len(gemini_a_dev)}, "
+            f"B={len(gemini_b_train)}/{len(gemini_b_dev)} ({len(gemini_rom_covered)} rom targets), "
+            f"C={len(gemini_c_train)}/{len(gemini_c_dev)}",
+            flush=True,
+        )
+
     def _build_split(pool: dict[str, list[dict[str, str]]], is_dev: bool) -> list[dict[str, Any]]:
         nonlocal decontam_dropped_gen
         records: list[dict[str, Any]] = []
@@ -560,14 +652,17 @@ def build_corpus(
         rom_samples_by_lang: dict[str, list[str]] = {}
         for rom_lbl in V1_CORE_ROMANIZED_LABELS:
             if not is_dev:
+                # When Gemini authentic WhatsApp romanizations cover this target, reduce rule-romanized
+                # dilution so authentic colloquial spelling forms 15-30% of the class!
+                gem_factor = 0.72 if rom_lbl in gemini_rom_covered else 1.0
                 if rom_lbl == "rus_Latn":
-                    rom_n = int(rom_n_base * 1.35)
+                    rom_n = int(rom_n_base * 1.25 * gem_factor)
                 elif rom_lbl == "ara_Latn":
-                    rom_n = int(rom_n_base * 1.25)
+                    rom_n = int(rom_n_base * 1.15 * gem_factor)
                 elif rom_lbl in ("mkd_Latn", "bul_Latn"):
-                    rom_n = int(rom_n_base * 0.85)
+                    rom_n = int(rom_n_base * 0.85 * gem_factor)
                 else:
-                    rom_n = rom_n_base
+                    rom_n = int(rom_n_base * gem_factor)
             else:
                 rom_n = rom_n_base
             src_lbl = ROMANIZE_SOURCE_MAP[rom_lbl]
@@ -627,12 +722,15 @@ def build_corpus(
                 src = r["src"]
                 records.append({"text": txt, "label": lbl, "y": LABEL_TO_ID[lbl], "src": src, "kind": "native"})
 
-                # Multi-scale short crops (~28%): half ultra-short (2-10 chars), half short (11-25 chars)
-                if len(txt) > 12 and rng.random() < 0.28:
-                    if rng.random() < 0.50:
+                # Multi-scale short crops (3 buckets: 2-10, 11-25, 26-55 chars)
+                if len(txt) > 12 and rng.random() < short_crop_prob:
+                    u = rng.random()
+                    if u < 0.42:
                         crop = random_short_crop(txt, rng, min_chars=2, max_chars=10)
+                    elif u < 0.80:
+                        crop = random_short_crop(txt, rng, min_chars=11, max_chars=25)
                     else:
-                        crop = random_short_crop(txt, rng, min_chars=11, max_chars=24)
+                        crop = random_short_crop(txt, rng, min_chars=26, max_chars=55)
                     if crop and crop != txt and passes_native_purity(crop, lbl, strict_web=False):
                         _maybe_add(crop, lbl, src, "short_crop")
 
@@ -697,6 +795,56 @@ def build_corpus(
         for _ in range(und_n):
             _maybe_add(generate_und_sample(rng), "und_Zyyy", "procedural_und", "und")
 
+        # Step 4E: Inject Gemini v0.2 gold-adjudicated cousins, colloquial WhatsApp romanizations,
+        # and authentic short mixed-script / loanword utterances (strict train/dev isolation!)
+        ga_rows = gemini_a_dev if is_dev else gemini_a_train
+        gb_rows = gemini_b_dev if is_dev else gemini_b_train
+        gc_rows = gemini_c_dev if is_dev else gemini_c_train
+
+        for r in ga_rows:
+            s = r["text"].strip()
+            lbl = r["label"]
+            k_kind = "zxx" if lbl == "zxx_Zxxx" else "short_crop"
+            _maybe_add(s, lbl, "gemini_adj", k_kind)
+            if not is_dev:
+                # 2x additional clean views on train for strong balanced cousin-boundary weight
+                _maybe_add(s, lbl, "gemini_adj_up", k_kind)
+                low = s.lower()
+                _maybe_add(low if low != s else _PUNCT_STRIP_RE.sub("", s).strip() or s, lbl, "gemini_adj_var", k_kind)
+
+        for r in gb_rows:
+            s = r["text"].strip()
+            lbl = r["label"]
+            _maybe_add(s, lbl, "gemini_rom", "romanized")
+            if not is_dev:
+                # 4x additional multi-scale colloquial views (full lower/no-punct, medium crop, short crop, jitter)
+                v_clean = _PUNCT_STRIP_RE.sub("", s).strip().lower()
+                if len(v_clean) >= 3:
+                    _maybe_add(v_clean, lbl, "gemini_rom_clean", "romanized")
+                if len(s) >= 18:
+                    c_med = random_short_crop(s, rng, min_chars=12, max_chars=36)
+                    if len(c_med) >= 4:
+                        _maybe_add(c_med, lbl, "gemini_rom_med", "romanized")
+                    c_sh = random_short_crop(s, rng, min_chars=5, max_chars=16)
+                    if len(c_sh) >= 4:
+                        _maybe_add(c_sh, lbl, "gemini_rom_short", "romanized")
+                else:
+                    _maybe_add(s.lower(), lbl, "gemini_rom_low", "romanized")
+                v_jit = _rom_colloquial_jitter(s, rng)
+                if len(v_jit) >= 4:
+                    _maybe_add(v_jit, lbl, "gemini_rom_jit", "romanized")
+
+        for r in gc_rows:
+            s = r["text"].strip()
+            lbl = r["label"]
+            _maybe_add(s, lbl, "gemini_mix", "loanword_mix")
+            if not is_dev:
+                # 2x additional views on train so short CJK+ASCII dev chat & loanword negatives carry crisp weight
+                _maybe_add(s.lower(), lbl, "gemini_mix_low", "loanword_mix")
+                v_np = _PUNCT_STRIP_RE.sub(" ", s).strip()
+                v_np = " ".join(v_np.split())
+                _maybe_add(v_np if len(v_np) >= 4 else s, lbl, "gemini_mix_var", "loanword_mix")
+
         rng.shuffle(records)
         return records
 
@@ -704,36 +852,53 @@ def build_corpus(
     dev_records = _build_split(dev_pool, is_dev=True)
 
     hard_mined_added = 0
+    hard_mined_skipped_cousin = 0
+    hard_mined_capped = 0
     if hard_mined_path is not None and hard_mined_path.exists():
-        print(f"  Merging Goldilocks hard-mined examples from {hard_mined_path} into train split ONLY...", flush=True)
-        dctx = zstd.ZstdDecompressor()
-        with hard_mined_path.open("rb") as fh, dctx.stream_reader(fh) as reader:
-            for line in io.TextIOWrapper(reader, encoding="utf-8"):
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                txt = str(rec.get("text", "")).strip()
-                lbl = str(rec.get("label", ""))
-                if not txt or lbl not in LABEL_TO_ID:
-                    continue
-                if decontam.is_contaminated(txt):
-                    decontam_dropped_gen += 1
-                    continue
-                train_records.append(
-                    {
-                        "text": txt,
-                        "label": lbl,
-                        "y": LABEL_TO_ID[lbl],
-                        "src": str(rec.get("src", "hard_mined")),
-                        "kind": str(rec.get("kind", "short_crop")),
-                    }
-                )
-                hard_mined_added += 1
+        print(
+            f"  Merging Goldilocks hard-mined examples from {hard_mined_path} "
+            f"(cap_ratio={hard_cap_ratio:.2%}, exclude_cousins={exclude_cousin_hard})...",
+            flush=True,
+        )
+        base_counts = Counter(r["label"] for r in train_records)
+        per_lbl_added: Counter[str] = Counter()
+        raw_hard = _load_jsonl_zst(hard_mined_path)
+        rng.shuffle(raw_hard)
+        for rec in raw_hard:
+            txt = str(rec.get("text", "")).strip()
+            lbl = str(rec.get("label", ""))
+            if not txt or lbl not in LABEL_TO_ID:
+                continue
+            if exclude_cousin_hard and lbl in COUSIN_EXCLUDE_RAW_HARD:
+                hard_mined_skipped_cousin += 1
+                continue
+            cap_n = int(base_counts[lbl] * hard_cap_ratio)
+            if per_lbl_added[lbl] >= cap_n:
+                hard_mined_capped += 1
+                continue
+            if decontam.is_contaminated(txt):
+                decontam_dropped_gen += 1
+                continue
+            train_records.append(
+                {
+                    "text": txt,
+                    "label": lbl,
+                    "y": LABEL_TO_ID[lbl],
+                    "src": str(rec.get("src", "hard_mined")),
+                    "kind": str(rec.get("kind", "short_crop")),
+                }
+            )
+            per_lbl_added[lbl] += 1
+            hard_mined_added += 1
         rng.shuffle(train_records)
-        print(f"  Merged {hard_mined_added:,} verified Goldilocks hard examples into train split.", flush=True)
+        print(
+            f"  Merged {hard_mined_added:,} symmetrically capped hard examples "
+            f"(skipped_cousin={hard_mined_skipped_cousin:,}, capped={hard_mined_capped:,}).",
+            flush=True,
+        )
 
-    # Final leak guard: verify 0 normalized overlap >= 10 chars between train (incl. hard-mined) and dev
-    dev_norms = {normalize_text(r["text"]) for r in dev_records if len(normalize_text(r["text"])) >= 10}
+    # Final leak guard: verify 0 normalized overlap >= 8 chars between train and dev
+    dev_norms = {normalize_text(r["text"]) for r in dev_records if len(normalize_text(r["text"])) >= 8}
     before_train = len(train_records)
     train_records = [r for r in train_records if normalize_text(r["text"]) not in dev_norms]
     cross_dropped = before_train - len(train_records)
@@ -775,37 +940,49 @@ def build_corpus(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build source-disjoint decontaminated lect corpus.")
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v2b")
-    parser.add_argument("--preset", choices=["pilot", "scale_v2", "scale_v2b"], default="scale_v2b")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v3")
+    parser.add_argument("--preset", choices=["pilot", "scale_v2", "scale_v2b", "scale_v3"], default="scale_v3")
+    parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--base-target", type=int, default=None)
     parser.add_argument("--priority-target", type=int, default=None)
     parser.add_argument("--romanized-target", type=int, default=None)
     parser.add_argument("--zxx-target", type=int, default=None)
     parser.add_argument("--und-target", type=int, default=None)
+    parser.add_argument("--short-crop-prob", type=float, default=None)
     parser.add_argument("--workers", type=int, default=10)
     parser.add_argument("--force-refresh", action="store_true")
     parser.add_argument("--refresh-labels", nargs="*", default=[])
     parser.add_argument("--hard-mined", type=Path, default=None)
+    parser.add_argument("--hard-cap-ratio", type=float, default=0.05)
+    parser.add_argument("--exclude-cousin-hard", action="store_true")
+    parser.add_argument("--gemini-dir", type=Path, default=None)
     args = parser.parse_args()
 
     if args.preset == "pilot":
-        defaults = {"base_target": 12000, "priority_target": 18000, "romanized_target": 18000, "zxx_target": 36000, "und_target": 10000}
+        defaults = {"base_target": 12000, "priority_target": 18000, "romanized_target": 18000, "zxx_target": 36000, "und_target": 10000, "short_crop_prob": 0.28, "cache_dir": RAW_CACHE_V2_DIR}
     elif args.preset == "scale_v2":
-        defaults = {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 160000, "und_target": 36000}
+        defaults = {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 160000, "und_target": 36000, "short_crop_prob": 0.28, "cache_dir": RAW_CACHE_V2_DIR}
+    elif args.preset == "scale_v2b":
+        defaults = {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 200000, "und_target": 36000, "short_crop_prob": 0.28, "cache_dir": RAW_CACHE_V2_DIR}
     else:
-        defaults = {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 200000, "und_target": 36000}
+        defaults = {"base_target": 45000, "priority_target": 68000, "romanized_target": 26000, "zxx_target": 220000, "und_target": 40000, "short_crop_prob": 0.34, "cache_dir": RAW_CACHE_V3_DIR}
 
     build_corpus(
         args.out,
+        cache_dir=args.cache_dir or defaults["cache_dir"],
         base_target=args.base_target or defaults["base_target"],
         priority_target=args.priority_target or defaults["priority_target"],
         romanized_target=args.romanized_target or defaults["romanized_target"],
         zxx_target=args.zxx_target or defaults["zxx_target"],
         und_target=args.und_target or defaults["und_target"],
+        short_crop_prob=args.short_crop_prob if args.short_crop_prob is not None else defaults["short_crop_prob"],
         workers=args.workers,
         force_refresh=args.force_refresh,
         refresh_labels=set(args.refresh_labels),
         hard_mined_path=args.hard_mined,
+        hard_cap_ratio=args.hard_cap_ratio,
+        exclude_cousin_hard=args.exclude_cousin_hard or (args.gemini_dir is not None),
+        gemini_dir=args.gemini_dir,
     )
 
 

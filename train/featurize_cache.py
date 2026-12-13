@@ -26,6 +26,7 @@ from train.features import (
     DEFAULT_NUM_BUCKETS,
     extract_hash_ids,
     extract_struct_features,
+    normalize_bytes_text,
 )
 from train.script_guard import D_STRUCT
 
@@ -64,7 +65,7 @@ def _featurize_chunk(
         hash_lists.append(hids)
         hash_lens[i] = len(hids)
 
-        raw = text.encode("utf-8", errors="ignore")
+        raw = normalize_bytes_text(text).encode("utf-8", errors="ignore")
         bl = len(raw)
         if bl == 0:
             byte_lens[i] = 0

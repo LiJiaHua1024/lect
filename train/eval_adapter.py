@@ -17,11 +17,13 @@ from train.features import (
     extract_byte_ids,
     extract_hash_ids,
     extract_struct_features,
+    normalize_bytes_text,
 )
 
 PILOT_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "pilot_v1"
 V2_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "scale_v2"
 V2B_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "scale_v2b"
+V3_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "scale_v3"
 
 
 def _softmax_np(logits: np.ndarray) -> np.ndarray:
@@ -269,7 +271,7 @@ class LectTorchAdapter(DetectorAdapter):
             if self._arch in ("byte_cnn", "hybrid"):
                 if self._norm_type == "layernorm":
                     # Length-invariant Channel LayerNorm: run at true input byte length (3-6x faster on short text!)
-                    raw = text.encode("utf-8", errors="ignore")
+                    raw = normalize_bytes_text(text).encode("utf-8", errors="ignore")
                     n = len(raw)
                     if n == 0:
                         b_t = torch.full((1, 8), BYTE_PAD_ID, dtype=torch.long)
@@ -484,6 +486,38 @@ def discover_pilot_adapters() -> list[DetectorAdapter]:
                 s2_v2b,
                 config_json=V2B_CKPT_DIR / "cascade_v2b_config.json",
                 display_name="lect_v2b_cascade (Stage1 INT8 -> Stage2 LayerNorm CNN, 122 langs)",
+                default_s1_weight=0.62,
+                default_noise_alpha=0.50,
+            )
+        )
+    s2_spec = V2B_CKPT_DIR / "v2b_stage2_specialist.pt"
+    if s1_v2b.exists() and s2_spec.exists():
+        out.append(
+            LectCascadeAdapter(
+                "lect_v2b_specialist_cascade",
+                s1_v2b,
+                s2_spec,
+                config_json=V2B_CKPT_DIR / "cascade_v2b_specialist_config.json",
+                display_name="lect_v2b_specialist_cascade (Stage1 Frozen -> Stage2 Residual Specialist)",
+                default_s1_weight=0.70,
+                default_noise_alpha=0.50,
+            )
+        )
+    # Phase 5 / v0.2.0 Scale v3 checkpoints (Gemini-distilled + clean balanced scaling)
+    s1_v3 = V3_CKPT_DIR / "v3_stage1_hash_int8.npz"
+    s2_v3 = V3_CKPT_DIR / "v3_stage2_cnn.pt"
+    if s1_v3.exists():
+        out.append(LectHashInt8Adapter("lect_v3_stage1_int8", s1_v3))
+    if s2_v3.exists():
+        out.append(LectTorchAdapter("lect_v3_stage2_cnn", s2_v3, "lect_v3_stage2_cnn (ByteCNN v3 LayerNorm DualHead, 122 langs)", noise_alpha=0.50))
+    if s1_v3.exists() and s2_v3.exists():
+        out.append(
+            LectCascadeAdapter(
+                "lect_v3_cascade",
+                s1_v3,
+                s2_v3,
+                config_json=V3_CKPT_DIR / "cascade_v3_config.json",
+                display_name="lect_v3_cascade (Stage1 INT8 -> Stage2 LayerNorm CNN v0.2)",
                 default_s1_weight=0.62,
                 default_noise_alpha=0.50,
             )

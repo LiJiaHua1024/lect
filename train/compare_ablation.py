@@ -57,9 +57,15 @@ def build_ablation_report(split: str, models: list[str], prefix: str = "phase2a"
 
     featured_roc = [
         m
-        for m in ("eldc", "glotlid_v4", "py3langid", "lect_rust_fast", "lect_rust_stage2", "lect_rust_cascade")
+        for m in ("eldc", "glotlid_v4", "py3langid", "lect_v02_rust_fast", "lect_v02_rust_stage2", "lect_v02_rust_cascade")
         if m in roc_map
     ]
+    if len(featured_roc) < 4:
+        featured_roc = [
+            m
+            for m in ("eldc", "glotlid_v4", "py3langid", "lect_rust_fast", "lect_rust_stage2", "lect_rust_cascade")
+            if m in roc_map
+        ]
     if len(featured_roc) < 4:
         featured_roc = [
             m
@@ -75,15 +81,25 @@ def build_ablation_report(split: str, models: list[str], prefix: str = "phase2a"
             featured_models=featured_roc,
         )
     if len_map:
-        cand_len = (
+        cand_len_v02 = (
             "eldc",
             "lingua_high",
             "glotlid_v4",
             "py3langid",
-            "lect_rust_fast",
-            "lect_rust_cascade",
+            "lect_v02_rust_fast",
+            "lect_v02_rust_cascade",
         )
-        featured_len = {m: len_map[m] for m in cand_len if m in len_map}
+        featured_len = {m: len_map[m] for m in cand_len_v02 if m in len_map}
+        if len(featured_len) < 5:
+            cand_len = (
+                "eldc",
+                "lingua_high",
+                "glotlid_v4",
+                "py3langid",
+                "lect_rust_fast",
+                "lect_rust_cascade",
+            )
+            featured_len = {m: len_map[m] for m in cand_len if m in len_map}
         if len(featured_len) < 5:
             cand_len_fb = (
                 "eldc",

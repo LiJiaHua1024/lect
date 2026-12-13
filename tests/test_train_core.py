@@ -18,7 +18,14 @@ from train.augment import (
     mix_code_switch,
 )
 from train.eval_adapter import LectHashInt8Adapter
-from train.features import BYTE_PAD_ID, DEFAULT_MAX_BYTES, extract_byte_ids, extract_hash_ids, extract_struct_features
+from train.features import (
+    BYTE_PAD_ID,
+    DEFAULT_MAX_BYTES,
+    extract_byte_ids,
+    extract_hash_ids,
+    extract_struct_features,
+    normalize_bytes_text,
+)
 from train.models import ByteCNNNet, HashLinearNet, HybridNet
 from train.romanize import romanize_sample
 from train.script_guard import D_STRUCT, NUM_CLASSES, passes_native_purity
@@ -56,6 +63,13 @@ def test_hash_features_antspeak_and_bounds() -> None:
     assert all(0 <= x < 1024 for x in normal_ids + ant_ids)
     long_ids = extract_hash_ids("hello world " * 500, num_buckets=1024)
     assert len(long_ids) <= 384
+    # Stage-2 antspeak auto-collapse: preserves normal prose & math, collapses letter-spaced text
+    assert normalize_bytes_text("Hello world how are you") == "Hello world how are you"
+    assert normalize_bytes_text("1 + 2 = 3 + 4") == "1 + 2 = 3 + 4"
+    assert normalize_bytes_text("x = a + b + c + d") == "x = a + b + c + d"
+    assert normalize_bytes_text("H e l l o  w o r l d") == "Hello world"
+    assert normalize_bytes_text("A n o m e l e t t e") == "Anomelette"
+    assert normalize_bytes_text("今 天 天 气 很 好") == "今天天气很好"
 
 
 def test_romanizers_cover_all_25_targets() -> None:
