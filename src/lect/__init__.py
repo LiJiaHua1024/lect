@@ -14,7 +14,7 @@ from lect.detector import (
 from lect.download import ModelVariant, cache_dir, download_model
 from lect.types import Candidate, Detection, Mode
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "Candidate",

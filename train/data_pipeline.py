@@ -518,6 +518,7 @@ def build_corpus(
     hard_cap_ratio: float = 1.0,
     exclude_cousin_hard: bool = False,
     gemini_dir: Path | None = None,
+    gemini_v03_dir: Path | None = None,
 ) -> None:
     t0 = time.perf_counter()
     refresh_set = refresh_labels or set()
@@ -600,33 +601,60 @@ def build_corpus(
     gemini_b_dev: list[dict[str, Any]] = []
     gemini_c_train: list[dict[str, Any]] = []
     gemini_c_dev: list[dict[str, Any]] = []
-    gemini_rom_covered: set[str] = set()
+    gemini_v03_cousin_train: list[dict[str, Any]] = []
+    gemini_v03_cousin_dev: list[dict[str, Any]] = []
+    gemini_v03_code_train: list[dict[str, Any]] = []
+    gemini_v03_code_dev: list[dict[str, Any]] = []
+    gemini_rom_train_counts: Counter[str] = Counter()
 
+    def _split_gemini(rows: list[dict[str, Any]], dev_frac: float = 0.08) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        by_l: dict[str, list[dict[str, Any]]] = {}
+        seen_local: set[str] = set()
+        for r in rows:
+            s = str(r.get("text", "")).strip()
+            lbl_r = r.get("label")
+            if lbl_r in LABEL_TO_ID and s:
+                k = f"{lbl_r}\t{s.casefold()}"
+                if k not in seen_local:
+                    seen_local.add(k)
+                    by_l.setdefault(lbl_r, []).append(r)
+        tr_out: list[dict[str, Any]] = []
+        dv_out: list[dict[str, Any]] = []
+        for lbl_k in sorted(by_l):
+            bucket = by_l[lbl_k]
+            rng.shuffle(bucket)
+            n_dv = max(4, int(len(bucket) * dev_frac)) if len(bucket) >= 40 else 0
+            dv_out.extend(bucket[:n_dv])
+            tr_out.extend(bucket[n_dv:])
+        return tr_out, dv_out
+
+    rom_combined_raw: list[dict[str, Any]] = []
     if gemini_dir is not None and gemini_dir.exists():
-        def _split_gemini(rows: list[dict[str, Any]], dev_frac: float = 0.08) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-            by_l: dict[str, list[dict[str, Any]]] = {}
-            for r in rows:
-                if r.get("label") in LABEL_TO_ID and r.get("text", "").strip():
-                    by_l.setdefault(r["label"], []).append(r)
-            tr_out: list[dict[str, Any]] = []
-            dv_out: list[dict[str, Any]] = []
-            for lbl_k in sorted(by_l):
-                bucket = by_l[lbl_k]
-                rng.shuffle(bucket)
-                n_dv = max(4, int(len(bucket) * dev_frac)) if len(bucket) >= 40 else 0
-                dv_out.extend(bucket[:n_dv])
-                tr_out.extend(bucket[n_dv:])
-            return tr_out, dv_out
-
         gemini_a_train, gemini_a_dev = _split_gemini(_load_jsonl_zst(gemini_dir / "task_a_adjudicated.jsonl.zst"))
-        gemini_b_train, gemini_b_dev = _split_gemini(_load_jsonl_zst(gemini_dir / "task_b_romanized.jsonl.zst"))
+        rom_combined_raw.extend(_load_jsonl_zst(gemini_dir / "task_b_romanized.jsonl.zst"))
         gemini_c_train, gemini_c_dev = _split_gemini(_load_jsonl_zst(gemini_dir / "task_c_mixed.jsonl.zst"))
-        gemini_rom_covered = {r["label"] for r in gemini_b_train}
+
+    if gemini_v03_dir is not None and gemini_v03_dir.exists():
+        rom_combined_raw.extend(_load_jsonl_zst(gemini_v03_dir / "target_a_romanized.jsonl.zst"))
+        gemini_v03_cousin_train, gemini_v03_cousin_dev = _split_gemini(
+            _load_jsonl_zst(gemini_v03_dir / "target_b_cousins.jsonl.zst")
+        )
+        gemini_v03_code_train, gemini_v03_code_dev = _split_gemini(
+            _load_jsonl_zst(gemini_v03_dir / "target_c_code.jsonl.zst")
+        )
+
+    if rom_combined_raw:
+        gemini_b_train, gemini_b_dev = _split_gemini(rom_combined_raw)
+        gemini_rom_train_counts = Counter(r["label"] for r in gemini_b_train)
+
+    if gemini_a_train or gemini_b_train or gemini_c_train or gemini_v03_cousin_train or gemini_v03_code_train:
         print(
-            f"  Loaded Gemini gold sets from {gemini_dir.name}: "
-            f"A={len(gemini_a_train)}/{len(gemini_a_dev)}, "
-            f"B={len(gemini_b_train)}/{len(gemini_b_dev)} ({len(gemini_rom_covered)} rom targets), "
-            f"C={len(gemini_c_train)}/{len(gemini_c_dev)}",
+            f"  Loaded Gemini gold sets: "
+            f"Adj={len(gemini_a_train)}/{len(gemini_a_dev)}, "
+            f"Rom={len(gemini_b_train)}/{len(gemini_b_dev)} ({len(gemini_rom_train_counts)} targets), "
+            f"Mix={len(gemini_c_train)}/{len(gemini_c_dev)}, "
+            f"ShortCousin={len(gemini_v03_cousin_train)}/{len(gemini_v03_cousin_dev)}, "
+            f"Code={len(gemini_v03_code_train)}/{len(gemini_v03_code_dev)}",
             flush=True,
         )
 
@@ -646,23 +674,21 @@ def build_corpus(
             records.append({"text": s, "label": label, "y": LABEL_TO_ID[label], "src": src, "kind": kind})
             return True
 
-        # Step 4A: Generate romanized samples first so we also have a clean romanized token pool
-        # for T6 hard-negative loanword injection into English/European matrix sentences!
+        # Step 4A: Generate romanized samples with 1:1 replacement budget against Gemini authentic rows
+        # so total per-class romanized volume stays balanced (~26k) with zero Latin-native prior bloat!
         rom_n_base = max(350, int(romanized_target * scale)) if is_dev else romanized_target
         rom_samples_by_lang: dict[str, list[str]] = {}
         for rom_lbl in V1_CORE_ROMANIZED_LABELS:
             if not is_dev:
-                # When Gemini authentic WhatsApp romanizations cover this target, reduce rule-romanized
-                # dilution so authentic colloquial spelling forms 15-30% of the class!
-                gem_factor = 0.72 if rom_lbl in gemini_rom_covered else 1.0
-                if rom_lbl == "rus_Latn":
-                    rom_n = int(rom_n_base * 1.25 * gem_factor)
-                elif rom_lbl == "ara_Latn":
-                    rom_n = int(rom_n_base * 1.15 * gem_factor)
+                if rom_lbl in ("rus_Latn", "ara_Latn"):
+                    target_total = int(rom_n_base * 1.15)
                 elif rom_lbl in ("mkd_Latn", "bul_Latn"):
-                    rom_n = int(rom_n_base * 0.85 * gem_factor)
+                    target_total = int(rom_n_base * 0.90)
                 else:
-                    rom_n = int(rom_n_base * gem_factor)
+                    target_total = rom_n_base
+                # Each Gemini rom row contributes ~4 multi-scale views on train; replace rule rows 1:1
+                gem_views_est = gemini_rom_train_counts.get(rom_lbl, 0) * 4
+                rom_n = max(int(target_total * 0.45), target_total - gem_views_est)
             else:
                 rom_n = rom_n_base
             src_lbl = ROMANIZE_SOURCE_MAP[rom_lbl]
@@ -795,11 +821,12 @@ def build_corpus(
         for _ in range(und_n):
             _maybe_add(generate_und_sample(rng), "und_Zyyy", "procedural_und", "und")
 
-        # Step 4E: Inject Gemini v0.2 gold-adjudicated cousins, colloquial WhatsApp romanizations,
-        # and authentic short mixed-script / loanword utterances (strict train/dev isolation!)
+        # Step 4E: Inject Gemini v0.2 + v0.3 gold sets (strict train/dev isolation!)
         ga_rows = gemini_a_dev if is_dev else gemini_a_train
         gb_rows = gemini_b_dev if is_dev else gemini_b_train
         gc_rows = gemini_c_dev if is_dev else gemini_c_train
+        gcus_rows = gemini_v03_cousin_dev if is_dev else gemini_v03_cousin_train
+        gcod_rows = gemini_v03_code_dev if is_dev else gemini_v03_code_train
 
         for r in ga_rows:
             s = r["text"].strip()
@@ -807,7 +834,6 @@ def build_corpus(
             k_kind = "zxx" if lbl == "zxx_Zxxx" else "short_crop"
             _maybe_add(s, lbl, "gemini_adj", k_kind)
             if not is_dev:
-                # 2x additional clean views on train for strong balanced cousin-boundary weight
                 _maybe_add(s, lbl, "gemini_adj_up", k_kind)
                 low = s.lower()
                 _maybe_add(low if low != s else _PUNCT_STRIP_RE.sub("", s).strip() or s, lbl, "gemini_adj_var", k_kind)
@@ -817,7 +843,7 @@ def build_corpus(
             lbl = r["label"]
             _maybe_add(s, lbl, "gemini_rom", "romanized")
             if not is_dev:
-                # 4x additional multi-scale colloquial views (full lower/no-punct, medium crop, short crop, jitter)
+                # 3x additional multi-scale colloquial views (4 views total -> matches 1:1 replacement budget)
                 v_clean = _PUNCT_STRIP_RE.sub("", s).strip().lower()
                 if len(v_clean) >= 3:
                     _maybe_add(v_clean, lbl, "gemini_rom_clean", "romanized")
@@ -825,9 +851,6 @@ def build_corpus(
                     c_med = random_short_crop(s, rng, min_chars=12, max_chars=36)
                     if len(c_med) >= 4:
                         _maybe_add(c_med, lbl, "gemini_rom_med", "romanized")
-                    c_sh = random_short_crop(s, rng, min_chars=5, max_chars=16)
-                    if len(c_sh) >= 4:
-                        _maybe_add(c_sh, lbl, "gemini_rom_short", "romanized")
                 else:
                     _maybe_add(s.lower(), lbl, "gemini_rom_low", "romanized")
                 v_jit = _rom_colloquial_jitter(s, rng)
@@ -839,11 +862,33 @@ def build_corpus(
             lbl = r["label"]
             _maybe_add(s, lbl, "gemini_mix", "loanword_mix")
             if not is_dev:
-                # 2x additional views on train so short CJK+ASCII dev chat & loanword negatives carry crisp weight
                 _maybe_add(s.lower(), lbl, "gemini_mix_low", "loanword_mix")
-                v_np = _PUNCT_STRIP_RE.sub(" ", s).strip()
-                v_np = " ".join(v_np.split())
+                v_np = " ".join(_PUNCT_STRIP_RE.sub(" ", s).split())
                 _maybe_add(v_np if len(v_np) >= 4 else s, lbl, "gemini_mix_var", "loanword_mix")
+
+        for r in gcus_rows:
+            s = r["text"].strip()
+            lbl = r["label"]
+            _maybe_add(s, lbl, "gemini_cousin", "short_crop")
+            if not is_dev:
+                _maybe_add(s.lower(), lbl, "gemini_cousin_low", "short_crop")
+                if len(s) >= 18:
+                    c_sh = random_short_crop(s, rng, min_chars=8, max_chars=22)
+                    if len(c_sh) >= 6:
+                        _maybe_add(c_sh, lbl, "gemini_cousin_crop", "short_crop")
+                else:
+                    _maybe_add(s, lbl, "gemini_cousin_up", "short_crop")
+
+        for r in gcod_rows:
+            s = r["text"].strip()
+            _maybe_add(s, "zxx_Zxxx", "gemini_code", "zxx")
+            if not is_dev:
+                _maybe_add(s.lower(), "zxx_Zxxx", "gemini_code_low", "zxx")
+                _maybe_add(s, "zxx_Zxxx", "gemini_code_up", "zxx")
+                if len(s) >= 36:
+                    sl = s[: rng.randint(16, min(68, len(s) - 4))].strip()
+                    if len(sl) >= 8:
+                        _maybe_add(sl, "zxx_Zxxx", "gemini_code_slice", "zxx")
 
         rng.shuffle(records)
         return records
@@ -940,8 +985,8 @@ def build_corpus(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build source-disjoint decontaminated lect corpus.")
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v3")
-    parser.add_argument("--preset", choices=["pilot", "scale_v2", "scale_v2b", "scale_v3"], default="scale_v3")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v4")
+    parser.add_argument("--preset", choices=["pilot", "scale_v2", "scale_v2b", "scale_v3", "scale_v4"], default="scale_v4")
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--base-target", type=int, default=None)
     parser.add_argument("--priority-target", type=int, default=None)
@@ -956,6 +1001,7 @@ def main() -> None:
     parser.add_argument("--hard-cap-ratio", type=float, default=0.05)
     parser.add_argument("--exclude-cousin-hard", action="store_true")
     parser.add_argument("--gemini-dir", type=Path, default=None)
+    parser.add_argument("--gemini-v03-dir", type=Path, default=None)
     args = parser.parse_args()
 
     if args.preset == "pilot":
@@ -964,8 +1010,10 @@ def main() -> None:
         defaults = {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 160000, "und_target": 36000, "short_crop_prob": 0.28, "cache_dir": RAW_CACHE_V2_DIR}
     elif args.preset == "scale_v2b":
         defaults = {"base_target": 30000, "priority_target": 50000, "romanized_target": 28000, "zxx_target": 200000, "und_target": 36000, "short_crop_prob": 0.28, "cache_dir": RAW_CACHE_V2_DIR}
-    else:
+    elif args.preset == "scale_v3":
         defaults = {"base_target": 45000, "priority_target": 68000, "romanized_target": 26000, "zxx_target": 220000, "und_target": 40000, "short_crop_prob": 0.34, "cache_dir": RAW_CACHE_V3_DIR}
+    else:
+        defaults = {"base_target": 45000, "priority_target": 68000, "romanized_target": 26000, "zxx_target": 220000, "und_target": 40000, "short_crop_prob": 0.36, "cache_dir": RAW_CACHE_V3_DIR}
 
     build_corpus(
         args.out,
@@ -983,6 +1031,7 @@ def main() -> None:
         hard_cap_ratio=args.hard_cap_ratio,
         exclude_cousin_hard=args.exclude_cousin_hard or (args.gemini_dir is not None),
         gemini_dir=args.gemini_dir,
+        gemini_v03_dir=args.gemini_v03_dir,
     )
 
 

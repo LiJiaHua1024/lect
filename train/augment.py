@@ -74,7 +74,10 @@ def apply_antspeak(text: str, rng: random.Random) -> str:
     words = text.strip().split()
     if not words:
         return text
-    sep = "  " if rng.random() < 0.7 else "   "
+    u = rng.random()
+    # Cover single-space-everywhere (50%), double-space (35%), and triple-space (15%) antspeak
+    # so Stage-2 learns both word-separated and fully-joined collapsed byte sequences.
+    sep = " " if u < 0.50 else ("  " if u < 0.85 else "   ")
     return sep.join(" ".join(list(w)) for w in words[:18])
 
 

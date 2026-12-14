@@ -17,7 +17,7 @@ from lect.aliases import LabelResolver
 from lect.cli import main as cli_main
 from lect.download import MODEL_SPECS, ModelSpec, build_mirror_urls, download_model
 
-BUNDLE_PATH = Path(__file__).resolve().parents[1] / "models" / "lect_v02.lect"
+BUNDLE_PATH = Path(__file__).resolve().parents[1] / "models" / "lect_v03.lect"
 HAS_BUNDLE = BUNDLE_PATH.exists()
 
 
@@ -50,7 +50,7 @@ def test_alias_resolver() -> None:
     assert pytest.approx(priors["zho_Hant"]) == 0.2
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v02.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v03.lect not built")
 def test_public_api_all_domains() -> None:
     det = lect.Detector(BUNDLE_PATH)
     assert det.has_stage2 is True
@@ -82,17 +82,20 @@ def test_public_api_all_domains() -> None:
     r_ru = det.detect("privet kak dela chto delaesh segodnya")
     assert r_ru.label == "rus_Latn" and r_ru.is_romanized
 
-    # v0.2 short mixed-script dev/chat & antspeak regression guards
+    # v0.2/v0.3 short mixed-script dev/chat, Arabizi, & antspeak regression guards
     assert det.detect("看下 log 里的错误").label == "zho_Hans"
     assert det.detect("git pushできないんだけど").label == "jpn_Jpan"
+    assert det.detect("3amel eh ya sa7bi").label == "ara_Latn"
     assert det.detect("H e l l o  w o r l d  h o w  a r e  y o u").label == "eng_Latn"
+    assert det.detect("T h i s i s a s h o r t e n g l i s h s e n t e n c e").label == "eng_Latn"
 
-    # Noise abstention (bare domain, bare email, license plate, code)
+    # Noise abstention (bare domain, bare email, license plate, code / SQL)
     for noise_txt in (
         "suministros.finanzas.es",
         "kevin71@hotmail.com",
         "4YR 531",
         "def parse_cfg(x: list[int]) -> float: return sum(x) / max(len(x), 1)",
+        "SELECT user_id, COUNT(*) FROM events WHERE status = 200 GROUP BY 1;",
     ):
         rn = det.detect(noise_txt)
         assert rn.is_noise, f"Expected noise for {noise_txt!r}, got {rn}"
@@ -117,7 +120,7 @@ def test_public_api_all_domains() -> None:
     assert len(lect.supported_labels()) == 122
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v02.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v03.lect not built")
 def test_multithreaded_concurrent_detection() -> None:
     det = lect.Detector(BUNDLE_PATH)
     inputs = [
@@ -138,16 +141,16 @@ def test_multithreaded_concurrent_detection() -> None:
 def test_mirror_url_building(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LECT_MIRROR_URLS", raising=False)
     monkeypatch.delenv("HF_ENDPOINT", raising=False)
-    urls = build_mirror_urls("lect_v02.lect")
+    urls = build_mirror_urls("lect_v03.lect")
     assert urls[0].startswith("https://huggingface.co/LiJiaHua1024/lect/resolve/main/")
     assert urls[1].startswith("https://github.com/LiJiaHua1024/lect/releases/download/")
 
     monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com/")
-    urls_cn = build_mirror_urls("lect_v02.lect")
-    assert urls_cn[0] == "https://hf-mirror.com/LiJiaHua1024/lect/resolve/main/lect_v02.lect"
+    urls_cn = build_mirror_urls("lect_v03.lect")
+    assert urls_cn[0] == "https://hf-mirror.com/LiJiaHua1024/lect/resolve/main/lect_v03.lect"
 
     monkeypatch.setenv("LECT_MIRROR_URLS", "https://intranet.corp/models")
-    assert build_mirror_urls("lect_v02.lect") == ["https://intranet.corp/models/lect_v02.lect"]
+    assert build_mirror_urls("lect_v03.lect") == ["https://intranet.corp/models/lect_v03.lect"]
 
 
 def test_downloader_mirror_fallback_and_sha256_verification(
@@ -212,7 +215,7 @@ def test_downloader_mirror_fallback_and_sha256_verification(
         srv.server_close()
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v02.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v03.lect not built")
 def test_cli_detect_json_info_and_subcommand_disambiguation(capsys: pytest.CaptureFixture[str]) -> None:
     rc = cli_main(["--json", "--model", str(BUNDLE_PATH), "ni zai gan ma ne"])
     assert rc == 0
@@ -229,4 +232,4 @@ def test_cli_detect_json_info_and_subcommand_disambiguation(capsys: pytest.Captu
     rc3 = cli_main(["info", "--model", str(BUNDLE_PATH)])
     assert rc3 == 0
     out3 = capsys.readouterr().out
-    assert "lect-v02" in out3 and "122 classes" in out3
+    assert "lect-v03" in out3 and "122 classes" in out3

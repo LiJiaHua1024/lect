@@ -220,12 +220,25 @@ def featurize_split(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Pre-extract binary feature cache for GPU training.")
     parser.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v2")
+    parser.add_argument("--num-buckets", type=int, default=DEFAULT_NUM_BUCKETS)
     parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
 
     cache_dir = args.data_dir / "cache"
-    train_meta = featurize_split(args.data_dir / "train.jsonl.zst", cache_dir, "train", workers=args.workers)
-    dev_meta = featurize_split(args.data_dir / "dev.jsonl.zst", cache_dir, "dev", workers=args.workers)
+    train_meta = featurize_split(
+        args.data_dir / "train.jsonl.zst",
+        cache_dir,
+        "train",
+        num_buckets=args.num_buckets,
+        workers=args.workers,
+    )
+    dev_meta = featurize_split(
+        args.data_dir / "dev.jsonl.zst",
+        cache_dir,
+        "dev",
+        num_buckets=args.num_buckets,
+        workers=args.workers,
+    )
     (cache_dir / "meta.json").write_text(
         json.dumps({"train": train_meta, "dev": dev_meta}, indent=2),
         encoding="utf-8",

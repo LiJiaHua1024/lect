@@ -30,12 +30,16 @@ def _collect_dev_outputs(
     model.to(device).eval()
     temp = float(payload["temperature"])
     has_aux = hasattr(model, "forward_with_aux") and bool(payload["config"].get("has_noise_head", False))
+    nb = payload["config"].get("num_buckets")
+    hash_mask = (int(nb) - 1) if (nb is not None and int(nb) > 0 and (int(nb) & (int(nb) - 1)) == 0) else None
 
     chunks: list[np.ndarray] = []
     n_chunks: list[np.ndarray] = []
-    for start in range(0, dev_ds.n, 2048):
-        idx = np.arange(start, min(dev_ds.n, start + 2048))
+    for start in range(0, dev_ds.n, 1024):
+        idx = np.arange(start, min(dev_ds.n, start + 1024))
         h_ids, h_off, b_ids, st, _ = dev_ds.get_batch(idx, device)
+        if hash_mask is not None and h_ids.numel() > 0:
+            h_ids = h_ids & hash_mask
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
             if has_aux:
                 logits, n_logit = model.forward_with_aux(h_ids, h_off, b_ids, st)  # type: ignore[operator]

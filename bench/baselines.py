@@ -658,6 +658,34 @@ def build_registry() -> dict[str, DetectorAdapter]:
                 "lect v0.2 (Rust native Cascade, 122 langs)",
             )
         )
+    bundle_v03 = repo_root / "models" / "lect_v03.lect"
+    bundle_v03_fast = repo_root / "models" / "lect_v03_fast.lect"
+    if bundle_v03_fast.exists():
+        adapters.append(
+            LectNativeAdapter(
+                "lect_v03_rust_fast",
+                bundle_v03_fast,
+                "fast",
+                "lect v0.3 (Rust native fast / Stage-1 512K INT8, 122 langs)",
+            )
+        )
+    if bundle_v03.exists():
+        adapters.append(
+            LectNativeAdapter(
+                "lect_v03_rust_stage2",
+                bundle_v03,
+                "stage2",
+                "lect v0.3 (Rust native Stage-2 3-Block CNN, 122 langs)",
+            )
+        )
+        adapters.append(
+            LectNativeAdapter(
+                "lect_v03_rust_cascade",
+                bundle_v03,
+                "auto",
+                "lect v0.3 (Rust native Cascade, 122 langs)",
+            )
+        )
     try:
         from train.eval_adapter import discover_pilot_adapters
     except ImportError:
