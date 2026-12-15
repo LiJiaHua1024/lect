@@ -1,7 +1,11 @@
 //! Stage-1 native inference: Pre-resolved INT8 EmbeddingBag + LayerNorm + SiLU 2-layer MLP with AVX2+FMA.
 
 use crate::bundle::{LectBundle, TensorSpan};
-use crate::simd::{acc_i8_scaled, acc_u4_scaled, dot_f32, silu_inplace};
+use crate::qgemm::{PackedI8Matrix, gemv_u7_i8_bias_scale};
+use crate::simd::{
+    emb_bag_i8_mean, emb_bag_u4_mean, gemv_f32_bias_scale, has_avx2_fma, layernorm_f32_inplace,
+    silu_inplace,
+};
 
 /// Branchless IEEE-754 binary16 (f16) -> f32 conversion.
 #[inline]
@@ -34,6 +38,7 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 pub struct Stage1Workspace {
     pub x: Vec<f32>,
     pub hidden: Vec<f32>,
+    pub q_buf: Vec<u8>,
 }
 
 impl Default for Stage1Workspace {
@@ -41,6 +46,7 @@ impl Default for Stage1Workspace {
         Self {
             x: Vec::with_capacity(128),
             hidden: Vec::with_capacity(256),
+            q_buf: Vec::with_capacity(256),
         }
     }
 }
@@ -60,8 +66,10 @@ pub struct Stage1Spans {
     pub in_norm_b: TensorSpan,
     pub fc1_w: TensorSpan,
     pub fc1_b: TensorSpan,
+    pub fc1_q: Option<PackedI8Matrix>,
     pub fc2_w: TensorSpan,
     pub fc2_b: TensorSpan,
+    pub fc2_q: Option<PackedI8Matrix>,
     pub num_buckets: usize,
     pub embed_dim: usize,
     pub struct_dim: usize,
@@ -94,16 +102,65 @@ impl Stage1Spans {
             }
             other => return Err(format!("Unsupported s1.emb_q dtype: {other}")),
         };
+        if !h.stage1.num_buckets.is_power_of_two() {
+            return Err(format!(
+                "stage1 num_buckets must be power of two, got {}",
+                h.stage1.num_buckets
+            ));
+        }
+        let emb_scale = bundle.span("s1.emb_scale", "f16")?;
+        if emb_scale.elem_len < h.stage1.num_buckets {
+            return Err("s1.emb_scale shorter than num_buckets".to_string());
+        }
+        match emb_quant {
+            EmbQuant::Int8 => {
+                if emb_q.elem_len < h.stage1.num_buckets * h.stage1.embed_dim {
+                    return Err("s1.emb_q (i8) shorter than num_buckets * embed_dim".to_string());
+                }
+            }
+            EmbQuant::UInt4Asym { emb_min } => {
+                if emb_q.elem_len < h.stage1.num_buckets * (h.stage1.embed_dim / 2) {
+                    return Err("s1.emb_q (u4) shorter than num_buckets * embed_dim / 2".to_string());
+                }
+                if emb_min.elem_len < h.stage1.num_buckets {
+                    return Err("s1.emb_min shorter than num_buckets".to_string());
+                }
+            }
+        }
+        let fc1_w = bundle.span("s1.fc1_w", "f32")?;
+        let fc2_w = bundle.span("s1.fc2_w", "f32")?;
+        let use_i8 = has_avx2_fma();
+        let d_in = h.stage1.embed_dim + h.struct_dim;
+        let fc1_q = if use_i8 {
+            Some(PackedI8Matrix::from_nk_f32(
+                bundle.slice_f32(fc1_w),
+                h.stage1.hidden_dim,
+                d_in,
+            ))
+        } else {
+            None
+        };
+        let fc2_q = if use_i8 {
+            Some(PackedI8Matrix::from_nk_f32(
+                bundle.slice_f32(fc2_w),
+                h.num_classes,
+                h.stage1.hidden_dim,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             emb_q,
-            emb_scale: bundle.span("s1.emb_scale", "f16")?,
+            emb_scale,
             emb_quant,
             in_norm_w: bundle.span("s1.in_norm_w", "f32")?,
             in_norm_b: bundle.span("s1.in_norm_b", "f32")?,
-            fc1_w: bundle.span("s1.fc1_w", "f32")?,
+            fc1_w,
             fc1_b: bundle.span("s1.fc1_b", "f32")?,
-            fc2_w: bundle.span("s1.fc2_w", "f32")?,
+            fc1_q,
+            fc2_w,
             fc2_b: bundle.span("s1.fc2_b", "f32")?,
+            fc2_q,
             num_buckets: h.stage1.num_buckets,
             embed_dim: h.stage1.embed_dim,
             struct_dim: h.struct_dim,
@@ -132,78 +189,50 @@ impl Stage1Spans {
 
         let d_emb = self.embed_dim;
         let d_in = d_emb + self.struct_dim;
-        ws.x.clear();
         ws.x.resize(d_in, 0.0f32);
 
-        // 1. Mean-pooled INT8 or packed UINT4-asymmetric EmbeddingBag (AVX2 FMA)
-        if !hash_ids.is_empty() {
-            let acc = &mut ws.x[..d_emb];
-            let inv_n = 1.0f32 / (hash_ids.len() as f32);
-            match self.emb_quant {
-                EmbQuant::Int8 => {
-                    let emb_q = bundle.slice_i8(self.emb_q);
-                    for &hid in hash_ids {
-                        let idx = hid as usize;
-                        let sc = f16_to_f32(emb_scale[idx]);
-                        let base = idx * d_emb;
-                        acc_i8_scaled(acc, &emb_q[base..base + d_emb], sc);
-                    }
-                    for a in acc.iter_mut() {
-                        *a *= inv_n;
-                    }
-                }
-                EmbQuant::UInt4Asym { emb_min } => {
-                    let emb_q = bundle.slice_u8(self.emb_q);
-                    let emb_min = bundle.slice_f16(emb_min);
-                    let row_bytes = d_emb / 2;
-                    let mut sum_min = 0.0f32;
-                    for &hid in hash_ids {
-                        let idx = hid as usize;
-                        let sc = f16_to_f32(emb_scale[idx]);
-                        sum_min += f16_to_f32(emb_min[idx]);
-                        let base = idx * row_bytes;
-                        acc_u4_scaled(acc, &emb_q[base..base + row_bytes], sc);
-                    }
-                    for a in acc.iter_mut() {
-                        *a = (*a + sum_min) * inv_n;
-                    }
-                }
+        // 1. Register-pinned mean-pooled INT8 or UINT4-asymmetric EmbeddingBag (AVX2+FMA+F16C)
+        match self.emb_quant {
+            EmbQuant::Int8 => {
+                emb_bag_i8_mean(
+                    &mut ws.x[..d_emb],
+                    hash_ids,
+                    bundle.slice_i8(self.emb_q),
+                    emb_scale,
+                    f16_to_f32,
+                );
+            }
+            EmbQuant::UInt4Asym { emb_min } => {
+                emb_bag_u4_mean(
+                    &mut ws.x[..d_emb],
+                    hash_ids,
+                    bundle.slice_u8(self.emb_q),
+                    emb_scale,
+                    bundle.slice_f16(emb_min),
+                    f16_to_f32,
+                );
             }
         }
 
-        // 2. Concatenate struct features & apply LayerNorm(d_in)
+        // 2. Concatenate struct features & apply vectorized LayerNorm(d_in)
         ws.x[d_emb..d_in].copy_from_slice(&struct_feats[..self.struct_dim]);
-        let mut mean = 0.0f32;
-        for &v in &ws.x {
-            mean += v;
-        }
-        mean /= d_in as f32;
-        let mut var = 0.0f32;
-        for &v in &ws.x {
-            let d = v - mean;
-            var += d * d;
-        }
-        let inv_std = 1.0f32 / (var / (d_in as f32) + 1e-5f32).sqrt();
-        for i in 0..d_in {
-            ws.x[i] = (ws.x[i] - mean) * inv_std * in_norm_w[i] + in_norm_b[i];
-        }
+        layernorm_f32_inplace(&mut ws.x[..d_in], in_norm_w, in_norm_b);
 
-        // 3. fc1 + vectorized SiLU
-        ws.hidden.clear();
+        // 3. fc1 + vectorized SiLU (L1-resident INT8 VPMADDUBSW or FP32 AVX2)
         ws.hidden.resize(self.hidden_dim, 0.0f32);
-        for o in 0..self.hidden_dim {
-            let row = &fc1_w[o * d_in..(o + 1) * d_in];
-            ws.hidden[o] = dot_f32(&ws.x, row) + fc1_b[o];
+        if let Some(ref q1) = self.fc1_q {
+            gemv_u7_i8_bias_scale(&ws.x[..d_in], q1, fc1_b, &mut ws.hidden, 1.0, &mut ws.q_buf);
+        } else {
+            gemv_f32_bias_scale(&ws.x[..d_in], fc1_w, fc1_b, &mut ws.hidden, 1.0);
         }
         silu_inplace(&mut ws.hidden);
 
         // 4. fc2 + temperature scaling
-        out_logits.clear();
         out_logits.resize(self.num_classes, 0.0f32);
-        let h_dim = self.hidden_dim;
-        for c in 0..self.num_classes {
-            let row = &fc2_w[c * h_dim..(c + 1) * h_dim];
-            out_logits[c] = (dot_f32(&ws.hidden, row) + fc2_b[c]) * self.inv_temp;
+        if let Some(ref q2) = self.fc2_q {
+            gemv_u7_i8_bias_scale(&ws.hidden, q2, fc2_b, out_logits, self.inv_temp, &mut ws.q_buf);
+        } else {
+            gemv_f32_bias_scale(&ws.hidden, fc2_w, fc2_b, out_logits, self.inv_temp);
         }
     }
 }

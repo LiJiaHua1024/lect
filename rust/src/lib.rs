@@ -5,17 +5,22 @@ mod casefold;
 mod engine;
 mod features;
 mod normalize;
+mod qgemm;
 mod simd;
 mod stage1;
 mod stage2;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::basic::CompareOp;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyList, PyString, PyTuple, PyType};
+use rayon::prelude::*;
 
-use crate::engine::{DetectionResult, InferenceMode, LectEngine};
+use crate::engine::{IndexedDetection, InferenceMode, LectEngine};
 
 fn parse_mode(mode: &str) -> PyResult<InferenceMode> {
     match mode {
@@ -29,23 +34,864 @@ fn parse_mode(mode: &str) -> PyResult<InferenceMode> {
     }
 }
 
-type PyDetectionTuple = (String, f32, bool, bool, Vec<(String, f32)>);
+#[inline]
+fn split_label_str(label: &str) -> (&str, &str) {
+    if let Some((lang, script)) = label.split_once('_') {
+        (lang, script)
+    } else {
+        (label, "Zyyy")
+    }
+}
 
-fn to_py_tuple(res: DetectionResult) -> PyDetectionTuple {
-    (res.label, res.prob, res.is_reliable, res.used_stage2, res.top_k)
+#[inline]
+fn is_noise_label(label: &str) -> bool {
+    matches!(label, "zxx_Zxxx" | "und_Zyyy")
+}
+
+#[inline]
+fn is_romanized_label(label: &str) -> bool {
+    matches!(
+        label,
+        "ara_Latn"
+            | "asm_Latn"
+            | "ben_Latn"
+            | "bul_Latn"
+            | "ell_Latn"
+            | "fas_Latn"
+            | "guj_Latn"
+            | "hin_Latn"
+            | "jpn_Latn"
+            | "kan_Latn"
+            | "kor_Latn"
+            | "mal_Latn"
+            | "mar_Latn"
+            | "mkd_Latn"
+            | "nep_Latn"
+            | "ori_Latn"
+            | "pan_Latn"
+            | "rus_Latn"
+            | "sin_Latn"
+            | "tam_Latn"
+            | "tel_Latn"
+            | "tha_Latn"
+            | "ukr_Latn"
+            | "urd_Latn"
+            | "zho_Latn"
+    )
+}
+
+#[inline]
+fn iso639_3_to_1(lang: &str) -> Option<&'static str> {
+    match lang {
+        "afr" => Some("af"),
+        "amh" => Some("am"),
+        "ara" => Some("ar"),
+        "asm" => Some("as"),
+        "aze" => Some("az"),
+        "bel" => Some("be"),
+        "ben" => Some("bn"),
+        "bos" => Some("bs"),
+        "bul" => Some("bg"),
+        "cat" => Some("ca"),
+        "ces" => Some("cs"),
+        "cym" => Some("cy"),
+        "dan" => Some("da"),
+        "deu" => Some("de"),
+        "ell" => Some("el"),
+        "eng" => Some("en"),
+        "epo" => Some("eo"),
+        "est" => Some("et"),
+        "eus" => Some("eu"),
+        "fas" => Some("fa"),
+        "fin" => Some("fi"),
+        "fra" => Some("fr"),
+        "gle" => Some("ga"),
+        "glg" => Some("gl"),
+        "guj" => Some("gu"),
+        "hau" => Some("ha"),
+        "heb" => Some("he"),
+        "hin" => Some("hi"),
+        "hrv" => Some("hr"),
+        "hun" => Some("hu"),
+        "hye" => Some("hy"),
+        "ind" => Some("id"),
+        "isl" => Some("is"),
+        "ita" => Some("it"),
+        "jpn" => Some("ja"),
+        "kan" => Some("kn"),
+        "kat" => Some("ka"),
+        "kaz" => Some("kk"),
+        "khm" => Some("km"),
+        "kor" => Some("ko"),
+        "kur" => Some("ku"),
+        "lao" => Some("lo"),
+        "lat" => Some("la"),
+        "lav" => Some("lv"),
+        "lit" => Some("lt"),
+        "lug" => Some("lg"),
+        "mal" => Some("ml"),
+        "mar" => Some("mr"),
+        "mkd" => Some("mk"),
+        "mlt" => Some("mt"),
+        "mon" => Some("mn"),
+        "mri" => Some("mi"),
+        "msa" => Some("ms"),
+        "mya" => Some("my"),
+        "nep" => Some("ne"),
+        "nld" => Some("nl"),
+        "nno" => Some("nn"),
+        "nob" => Some("nb"),
+        "nya" => Some("ny"),
+        "ori" => Some("or"),
+        "pan" => Some("pa"),
+        "pol" => Some("pl"),
+        "por" => Some("pt"),
+        "ron" => Some("ro"),
+        "rus" => Some("ru"),
+        "sin" => Some("si"),
+        "slk" => Some("sk"),
+        "slv" => Some("sl"),
+        "sna" => Some("sn"),
+        "som" => Some("so"),
+        "sot" => Some("st"),
+        "spa" => Some("es"),
+        "sqi" => Some("sq"),
+        "srp" => Some("sr"),
+        "swa" => Some("sw"),
+        "swe" => Some("sv"),
+        "tam" => Some("ta"),
+        "tel" => Some("te"),
+        "tgl" => Some("tl"),
+        "tha" => Some("th"),
+        "tsn" => Some("tn"),
+        "tur" => Some("tr"),
+        "ukr" => Some("uk"),
+        "urd" => Some("ur"),
+        "uzb" => Some("uz"),
+        "vie" => Some("vi"),
+        "xho" => Some("xh"),
+        "yor" => Some("yo"),
+        "zho" => Some("zh"),
+        "zul" => Some("zu"),
+        _ => None,
+    }
+}
+
+/// Pre-interned Python metadata for one canonical label (built once at `NativeEngine::new`).
+struct PyLabelMeta {
+    py_label: Py<PyString>,
+    py_lang: Py<PyString>,
+    py_script: Py<PyString>,
+    py_iso1: Option<Py<PyString>>,
+    label_s: String,
+    lang_s: String,
+    script_s: String,
+    iso1_s: Option<&'static str>,
+    is_romanized: bool,
+    is_noise: bool,
+}
+
+impl PyLabelMeta {
+    fn from_label(py: Python<'_>, label: &str) -> Self {
+        let (lang, script) = split_label_str(label);
+        let iso1 = iso639_3_to_1(lang);
+        Self {
+            py_label: PyString::intern(py, label).unbind(),
+            py_lang: PyString::intern(py, lang).unbind(),
+            py_script: PyString::intern(py, script).unbind(),
+            py_iso1: iso1.map(|s| PyString::intern(py, s).unbind()),
+            label_s: label.to_owned(),
+            lang_s: lang.to_owned(),
+            script_s: script.to_owned(),
+            iso1_s: iso1,
+            is_romanized: is_romanized_label(label),
+            is_noise: is_noise_label(label),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CandidateBacking {
+    Indexed {
+        meta: Arc<Vec<PyLabelMeta>>,
+        idx: u16,
+    },
+    Owned {
+        label: String,
+        language: String,
+        script: String,
+        iso639_1: Option<String>,
+        is_romanized: bool,
+    },
+}
+
+/// Single ranked language candidate with calibrated probability (native Rust frozen object).
+#[pyclass(frozen, module = "lect.types")]
+#[derive(Clone)]
+pub struct Candidate {
+    backing: CandidateBacking,
+    prob: f64,
+}
+
+impl Candidate {
+    #[inline]
+    fn from_indexed(meta: Arc<Vec<PyLabelMeta>>, idx: u16, prob: f32) -> Self {
+        Self {
+            backing: CandidateBacking::Indexed { meta, idx },
+            prob: prob as f64,
+        }
+    }
+
+    fn label_ref(&self) -> &str {
+        match &self.backing {
+            CandidateBacking::Indexed { meta, idx } => &meta[*idx as usize].label_s,
+            CandidateBacking::Owned { label, .. } => label,
+        }
+    }
+
+    fn lang_ref(&self) -> &str {
+        match &self.backing {
+            CandidateBacking::Indexed { meta, idx } => &meta[*idx as usize].lang_s,
+            CandidateBacking::Owned { language, .. } => language,
+        }
+    }
+
+    fn script_ref(&self) -> &str {
+        match &self.backing {
+            CandidateBacking::Indexed { meta, idx } => &meta[*idx as usize].script_s,
+            CandidateBacking::Owned { script, .. } => script,
+        }
+    }
+
+    fn iso1_ref(&self) -> Option<&str> {
+        match &self.backing {
+            CandidateBacking::Indexed { meta, idx } => meta[*idx as usize].iso1_s,
+            CandidateBacking::Owned { iso639_1, .. } => iso639_1.as_deref(),
+        }
+    }
+
+    fn romanized_flag(&self) -> bool {
+        match &self.backing {
+            CandidateBacking::Indexed { meta, idx } => meta[*idx as usize].is_romanized,
+            CandidateBacking::Owned { is_romanized, .. } => *is_romanized,
+        }
+    }
+
+    fn eq_cand(&self, other: &Self) -> bool {
+        self.label_ref() == other.label_ref()
+            && self.lang_ref() == other.lang_ref()
+            && self.script_ref() == other.script_ref()
+            && self.prob == other.prob
+            && self.iso1_ref() == other.iso1_ref()
+            && self.romanized_flag() == other.romanized_flag()
+    }
+}
+
+#[pymethods]
+impl Candidate {
+    #[new]
+    #[pyo3(signature = (label, language, script, prob, iso639_1=None, is_romanized=false))]
+    fn new(
+        label: String,
+        language: String,
+        script: String,
+        prob: f64,
+        iso639_1: Option<String>,
+        is_romanized: bool,
+    ) -> Self {
+        Self {
+            backing: CandidateBacking::Owned {
+                label,
+                language,
+                script,
+                iso639_1,
+                is_romanized,
+            },
+            prob,
+        }
+    }
+
+    #[classmethod]
+    fn from_raw(_cls: &Bound<'_, PyType>, label: String, prob: f64) -> Self {
+        let (lang, script) = split_label_str(&label);
+        let iso1 = iso639_3_to_1(lang).map(str::to_owned);
+        let is_rom = is_romanized_label(&label);
+        Self {
+            backing: CandidateBacking::Owned {
+                language: lang.to_owned(),
+                script: script.to_owned(),
+                label,
+                iso639_1: iso1,
+                is_romanized: is_rom,
+            },
+            prob,
+        }
+    }
+
+    #[getter]
+    fn label(&self, py: Python<'_>) -> Py<PyString> {
+        match &self.backing {
+            CandidateBacking::Indexed { meta, idx } => meta[*idx as usize].py_label.clone_ref(py),
+            CandidateBacking::Owned { label, .. } => PyString::new(py, label).unbind(),
+        }
+    }
+
+    #[getter]
+    fn language(&self, py: Python<'_>) -> Py<PyString> {
+        match &self.backing {
+            CandidateBacking::Indexed { meta, idx } => meta[*idx as usize].py_lang.clone_ref(py),
+            CandidateBacking::Owned { language, .. } => PyString::new(py, language).unbind(),
+        }
+    }
+
+    #[getter]
+    fn script(&self, py: Python<'_>) -> Py<PyString> {
+        match &self.backing {
+            CandidateBacking::Indexed { meta, idx } => meta[*idx as usize].py_script.clone_ref(py),
+            CandidateBacking::Owned { script, .. } => PyString::new(py, script).unbind(),
+        }
+    }
+
+    #[getter]
+    fn prob(&self) -> f64 {
+        self.prob
+    }
+
+    #[getter]
+    fn iso639_1(&self, py: Python<'_>) -> Option<Py<PyString>> {
+        match &self.backing {
+            CandidateBacking::Indexed { meta, idx } => meta[*idx as usize]
+                .py_iso1
+                .as_ref()
+                .map(|s| s.clone_ref(py)),
+            CandidateBacking::Owned { iso639_1, .. } => {
+                iso639_1.as_ref().map(|s| PyString::new(py, s).unbind())
+            }
+        }
+    }
+
+    #[getter]
+    fn is_romanized(&self) -> bool {
+        self.romanized_flag()
+    }
+
+    fn __repr__(&self) -> String {
+        let iso = match self.iso1_ref() {
+            Some(s) => format!("'{s}'"),
+            None => "None".to_string(),
+        };
+        let rom = if self.romanized_flag() { "True" } else { "False" };
+        format!(
+            "Candidate(label='{}', language='{}', script='{}', prob={}, iso639_1={}, is_romanized={})",
+            self.label_ref(),
+            self.lang_ref(),
+            self.script_ref(),
+            self.prob,
+            iso,
+            rom
+        )
+    }
+
+    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<PyObject> {
+        let py = other.py();
+        if let Ok(o) = other.extract::<PyRef<'_, Candidate>>() {
+            match op {
+                CompareOp::Eq => Ok(self.eq_cand(&o).into_pyobject(py)?.to_owned().into_any().unbind()),
+                CompareOp::Ne => Ok((!self.eq_cand(&o)).into_pyobject(py)?.to_owned().into_any().unbind()),
+                _ => Ok(py.NotImplemented()),
+            }
+        } else {
+            match op {
+                CompareOp::Eq => Ok(false.into_pyobject(py)?.to_owned().into_any().unbind()),
+                CompareOp::Ne => Ok(true.into_pyobject(py)?.to_owned().into_any().unbind()),
+                _ => Ok(py.NotImplemented()),
+            }
+        }
+    }
+}
+
+enum DetectionBacking {
+    Indexed {
+        meta: Arc<Vec<PyLabelMeta>>,
+        res: IndexedDetection,
+    },
+    Owned {
+        label: String,
+        language: String,
+        script: String,
+        prob: f64,
+        is_reliable: bool,
+        iso639_1: Option<String>,
+        is_romanized: bool,
+        is_noise: bool,
+        used_stage2: bool,
+        top_k: Vec<Candidate>,
+    },
+}
+
+/// Structured language identification result (zero-allocation native Rust frozen object).
+#[pyclass(frozen, module = "lect.types")]
+pub struct Detection {
+    backing: DetectionBacking,
+}
+
+impl Detection {
+    #[inline]
+    fn from_indexed(meta: Arc<Vec<PyLabelMeta>>, res: IndexedDetection) -> Self {
+        Self {
+            backing: DetectionBacking::Indexed { meta, res },
+        }
+    }
+
+    fn label_ref(&self) -> &str {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => &meta[res.best_idx as usize].label_s,
+            DetectionBacking::Owned { label, .. } => label,
+        }
+    }
+
+    fn lang_ref(&self) -> &str {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => &meta[res.best_idx as usize].lang_s,
+            DetectionBacking::Owned { language, .. } => language,
+        }
+    }
+
+    fn script_ref(&self) -> &str {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => &meta[res.best_idx as usize].script_s,
+            DetectionBacking::Owned { script, .. } => script,
+        }
+    }
+
+    fn iso1_ref(&self) -> Option<&str> {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => meta[res.best_idx as usize].iso1_s,
+            DetectionBacking::Owned { iso639_1, .. } => iso639_1.as_deref(),
+        }
+    }
+
+    fn prob_val(&self) -> f64 {
+        match &self.backing {
+            DetectionBacking::Indexed { res, .. } => res.prob as f64,
+            DetectionBacking::Owned { prob, .. } => *prob,
+        }
+    }
+
+    fn reliable_val(&self) -> bool {
+        match &self.backing {
+            DetectionBacking::Indexed { res, .. } => res.is_reliable,
+            DetectionBacking::Owned { is_reliable, .. } => *is_reliable,
+        }
+    }
+
+    fn romanized_val(&self) -> bool {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => meta[res.best_idx as usize].is_romanized,
+            DetectionBacking::Owned { is_romanized, .. } => *is_romanized,
+        }
+    }
+
+    fn noise_val(&self) -> bool {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => meta[res.best_idx as usize].is_noise,
+            DetectionBacking::Owned { is_noise, .. } => *is_noise,
+        }
+    }
+
+    fn stage2_val(&self) -> bool {
+        match &self.backing {
+            DetectionBacking::Indexed { res, .. } => res.used_stage2,
+            DetectionBacking::Owned { used_stage2, .. } => *used_stage2,
+        }
+    }
+
+    fn top_k_vec(&self) -> Vec<Candidate> {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => res
+                .top_k_slice()
+                .iter()
+                .map(|&(idx, p)| Candidate::from_indexed(Arc::clone(meta), idx, p))
+                .collect(),
+            DetectionBacking::Owned { top_k, .. } => top_k.clone(),
+        }
+    }
+}
+
+#[pymethods]
+impl Detection {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        label: String,
+        language: String,
+        script: String,
+        prob: f64,
+        is_reliable: bool,
+        iso639_1: Option<String>,
+        is_romanized: bool,
+        is_noise: bool,
+        used_stage2: bool,
+        top_k: Vec<Candidate>,
+    ) -> Self {
+        Self {
+            backing: DetectionBacking::Owned {
+                label,
+                language,
+                script,
+                prob,
+                is_reliable,
+                iso639_1,
+                is_romanized,
+                is_noise,
+                used_stage2,
+                top_k,
+            },
+        }
+    }
+
+    #[classmethod]
+    fn from_core(
+        _cls: &Bound<'_, PyType>,
+        raw: (String, f64, bool, bool, Vec<(String, f64)>),
+    ) -> Self {
+        let (label, prob, is_reliable, used_stage2, top_raw) = raw;
+        let (lang, script) = split_label_str(&label);
+        let iso1 = iso639_3_to_1(lang).map(str::to_owned);
+        let is_rom = is_romanized_label(&label);
+        let is_n = is_noise_label(&label);
+        let top_k: Vec<Candidate> = top_raw
+            .into_iter()
+            .map(|(lbl, p)| {
+                let (cl, cs) = split_label_str(&lbl);
+                let ci = iso639_3_to_1(cl).map(str::to_owned);
+                let cr = is_romanized_label(&lbl);
+                Candidate {
+                    backing: CandidateBacking::Owned {
+                        language: cl.to_owned(),
+                        script: cs.to_owned(),
+                        label: lbl,
+                        iso639_1: ci,
+                        is_romanized: cr,
+                    },
+                    prob: p,
+                }
+            })
+            .collect();
+        Self {
+            backing: DetectionBacking::Owned {
+                language: lang.to_owned(),
+                script: script.to_owned(),
+                label,
+                prob,
+                is_reliable,
+                iso639_1: iso1,
+                is_romanized: is_rom,
+                is_noise: is_n,
+                used_stage2,
+                top_k,
+            },
+        }
+    }
+
+    #[getter]
+    fn label(&self, py: Python<'_>) -> Py<PyString> {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => {
+                meta[res.best_idx as usize].py_label.clone_ref(py)
+            }
+            DetectionBacking::Owned { label, .. } => PyString::new(py, label).unbind(),
+        }
+    }
+
+    #[getter]
+    fn language(&self, py: Python<'_>) -> Py<PyString> {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => {
+                meta[res.best_idx as usize].py_lang.clone_ref(py)
+            }
+            DetectionBacking::Owned { language, .. } => PyString::new(py, language).unbind(),
+        }
+    }
+
+    #[getter]
+    fn script(&self, py: Python<'_>) -> Py<PyString> {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => {
+                meta[res.best_idx as usize].py_script.clone_ref(py)
+            }
+            DetectionBacking::Owned { script, .. } => PyString::new(py, script).unbind(),
+        }
+    }
+
+    #[getter]
+    fn prob(&self) -> f64 {
+        self.prob_val()
+    }
+
+    #[getter]
+    fn is_reliable(&self) -> bool {
+        self.reliable_val()
+    }
+
+    #[getter]
+    fn iso639_1(&self, py: Python<'_>) -> Option<Py<PyString>> {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => meta[res.best_idx as usize]
+                .py_iso1
+                .as_ref()
+                .map(|s| s.clone_ref(py)),
+            DetectionBacking::Owned { iso639_1, .. } => {
+                iso639_1.as_ref().map(|s| PyString::new(py, s).unbind())
+            }
+        }
+    }
+
+    #[getter]
+    fn is_romanized(&self) -> bool {
+        self.romanized_val()
+    }
+
+    #[getter]
+    fn is_noise(&self) -> bool {
+        self.noise_val()
+    }
+
+    #[getter]
+    fn used_stage2(&self) -> bool {
+        self.stage2_val()
+    }
+
+    #[getter]
+    fn top_k<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        match &self.backing {
+            DetectionBacking::Indexed { meta, res } => {
+                let slice = res.top_k_slice();
+                let mut objs: Vec<Py<Candidate>> = Vec::with_capacity(slice.len());
+                for &(idx, p) in slice {
+                    objs.push(Py::new(
+                        py,
+                        Candidate::from_indexed(Arc::clone(meta), idx, p),
+                    )?);
+                }
+                PyTuple::new(py, objs)
+            }
+            DetectionBacking::Owned { top_k, .. } => {
+                let mut objs: Vec<Py<Candidate>> = Vec::with_capacity(top_k.len());
+                for c in top_k {
+                    objs.push(Py::new(py, c.clone())?);
+                }
+                PyTuple::new(py, objs)
+            }
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        let iso = match self.iso1_ref() {
+            Some(s) => format!("'{s}'"),
+            None => "None".to_string(),
+        };
+        let py_bool = |b: bool| if b { "True" } else { "False" };
+        let cands = self.top_k_vec();
+        let top_s: Vec<String> = cands.iter().map(|c| c.__repr__()).collect();
+        let tup_s = if top_s.len() == 1 {
+            format!("({},)", top_s[0])
+        } else {
+            format!("({})", top_s.join(", "))
+        };
+        format!(
+            "Detection(label='{}', language='{}', script='{}', prob={}, is_reliable={}, iso639_1={}, is_romanized={}, is_noise={}, used_stage2={}, top_k={})",
+            self.label_ref(),
+            self.lang_ref(),
+            self.script_ref(),
+            self.prob_val(),
+            py_bool(self.reliable_val()),
+            iso,
+            py_bool(self.romanized_val()),
+            py_bool(self.noise_val()),
+            py_bool(self.stage2_val()),
+            tup_s
+        )
+    }
+
+    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<PyObject> {
+        let py = other.py();
+        if let Ok(o) = other.extract::<PyRef<'_, Detection>>() {
+            let eq = self.label_ref() == o.label_ref()
+                && self.lang_ref() == o.lang_ref()
+                && self.script_ref() == o.script_ref()
+                && self.prob_val() == o.prob_val()
+                && self.reliable_val() == o.reliable_val()
+                && self.iso1_ref() == o.iso1_ref()
+                && self.romanized_val() == o.romanized_val()
+                && self.noise_val() == o.noise_val()
+                && self.stage2_val() == o.stage2_val()
+                && {
+                    let a = self.top_k_vec();
+                    let b = o.top_k_vec();
+                    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_cand(y))
+                };
+            match op {
+                CompareOp::Eq => Ok(eq.into_pyobject(py)?.to_owned().into_any().unbind()),
+                CompareOp::Ne => Ok((!eq).into_pyobject(py)?.to_owned().into_any().unbind()),
+                _ => Ok(py.NotImplemented()),
+            }
+        } else {
+            match op {
+                CompareOp::Eq => Ok(false.into_pyobject(py)?.to_owned().into_any().unbind()),
+                CompareOp::Ne => Ok(true.into_pyobject(py)?.to_owned().into_any().unbind()),
+                _ => Ok(py.NotImplemented()),
+            }
+        }
+    }
+}
+
+type PyDetectionTuple = (Py<PyString>, f32, bool, bool, Vec<(Py<PyString>, f32)>);
+
+/// Pack any Python iterable of `str` into ONE contiguous UTF-8 byte buffer + offsets (2 allocs total).
+fn pack_py_texts(texts: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<usize>)> {
+    let hint = texts.len().unwrap_or(16);
+    let mut flat = Vec::with_capacity(hint.saturating_mul(48));
+    let mut offsets = Vec::with_capacity(hint + 1);
+    offsets.push(0);
+
+    if let Ok(list) = texts.downcast::<PyList>() {
+        for item in list.iter() {
+            let ps = item
+                .downcast::<PyString>()
+                .map_err(|_| PyTypeError::new_err("detect_batch expects strings"))?;
+            flat.extend_from_slice(ps.to_str()?.as_bytes());
+            offsets.push(flat.len());
+        }
+    } else if let Ok(tup) = texts.downcast::<PyTuple>() {
+        for item in tup.iter() {
+            let ps = item
+                .downcast::<PyString>()
+                .map_err(|_| PyTypeError::new_err("detect_batch expects strings"))?;
+            flat.extend_from_slice(ps.to_str()?.as_bytes());
+            offsets.push(flat.len());
+        }
+    } else {
+        for item in texts.try_iter()? {
+            let item = item?;
+            let ps = item
+                .downcast::<PyString>()
+                .map_err(|_| PyTypeError::new_err("detect_batch expects strings"))?;
+            flat.extend_from_slice(ps.to_str()?.as_bytes());
+            offsets.push(flat.len());
+        }
+    }
+    Ok((flat, offsets))
 }
 
 #[pyclass(frozen)]
 struct NativeEngine {
     inner: LectEngine,
+    meta: Arc<Vec<PyLabelMeta>>,
+}
+
+impl NativeEngine {
+    fn resolve_cands(&self, candidates: Option<Vec<String>>) -> Option<Vec<usize>> {
+        candidates.map(|cs| {
+            cs.iter()
+                .filter_map(|c| self.inner.label_index(c))
+                .collect()
+        })
+    }
+
+    fn resolve_priors(&self, priors: Option<HashMap<String, f32>>) -> Option<Vec<(usize, f32)>> {
+        priors.map(|mp| {
+            mp.iter()
+                .filter_map(|(k, &v)| {
+                    if v > 0.0 {
+                        self.inner.label_index(k).map(|i| (i, v.ln()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn indexed_to_tuple(&self, py: Python<'_>, res: IndexedDetection) -> PyDetectionTuple {
+        let meta = &self.meta;
+        let lbl = meta[res.best_idx as usize].py_label.clone_ref(py);
+        let top = res
+            .top_k_slice()
+            .iter()
+            .map(|&(idx, p)| (meta[idx as usize].py_label.clone_ref(py), p))
+            .collect();
+        (lbl, res.prob, res.is_reliable, res.used_stage2, top)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_batch_indexed(
+        &self,
+        py: Python<'_>,
+        flat: Vec<u8>,
+        offsets: Vec<usize>,
+        m: InferenceMode,
+        top_k: usize,
+        cand_idx: Option<Vec<usize>>,
+        prior_pairs: Option<Vec<(usize, f32)>>,
+    ) -> Vec<IndexedDetection> {
+        let n = offsets.len().saturating_sub(1);
+        if n == 0 {
+            return Vec::new();
+        }
+        let use_parallel = n >= 64 || (m != InferenceMode::Fast && n >= 16);
+        py.allow_threads(|| {
+            if use_parallel {
+                (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        // Safety: flat only contains valid UTF-8 bytes pushed from Python `&str`s.
+                        let s = unsafe {
+                            std::str::from_utf8_unchecked(&flat[offsets[i]..offsets[i + 1]])
+                        };
+                        self.inner.detect_indexed(
+                            s,
+                            m,
+                            top_k,
+                            cand_idx.as_deref(),
+                            prior_pairs.as_deref(),
+                        )
+                    })
+                    .collect()
+            } else {
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let s = unsafe {
+                        std::str::from_utf8_unchecked(&flat[offsets[i]..offsets[i + 1]])
+                    };
+                    out.push(self.inner.detect_indexed(
+                        s,
+                        m,
+                        top_k,
+                        cand_idx.as_deref(),
+                        prior_pairs.as_deref(),
+                    ));
+                }
+                out
+            }
+        })
+    }
 }
 
 #[pymethods]
 impl NativeEngine {
     #[new]
-    fn new(bundle_path: PathBuf) -> PyResult<Self> {
+    fn new(py: Python<'_>, bundle_path: PathBuf) -> PyResult<Self> {
         let inner = LectEngine::open(&bundle_path).map_err(PyValueError::new_err)?;
-        Ok(Self { inner })
+        let meta: Vec<PyLabelMeta> = inner
+            .labels()
+            .iter()
+            .map(|lbl| PyLabelMeta::from_label(py, lbl))
+            .collect();
+        Ok(Self {
+            inner,
+            meta: Arc::new(meta),
+        })
     }
 
     #[getter]
@@ -59,8 +905,8 @@ impl NativeEngine {
     }
 
     #[getter]
-    fn labels(&self) -> Vec<String> {
-        self.inner.labels().to_vec()
+    fn labels(&self, py: Python<'_>) -> Vec<Py<PyString>> {
+        self.meta.iter().map(|m| m.py_label.clone_ref(py)).collect()
     }
 
     #[getter]
@@ -73,11 +919,58 @@ impl NativeEngine {
         self.inner.stage2_calls()
     }
 
+    /// Zero-overhead native `Detection` construction (zero Python string allocs, lazy `top_k`).
+    #[pyo3(signature = (text, mode="auto", top_k=5, candidates=None, priors=None))]
+    fn detect_obj(
+        &self,
+        text: &str,
+        mode: &str,
+        top_k: usize,
+        candidates: Option<Vec<String>>,
+        priors: Option<HashMap<String, f32>>,
+    ) -> PyResult<Detection> {
+        let m = parse_mode(mode)?;
+        let cand_idx = self.resolve_cands(candidates);
+        let prior_pairs = self.resolve_priors(priors);
+        let res = self.inner.detect_indexed(
+            text,
+            m,
+            top_k,
+            cand_idx.as_deref(),
+            prior_pairs.as_deref(),
+        );
+        Ok(Detection::from_indexed(Arc::clone(&self.meta), res))
+    }
+
+    /// Multi-core GIL-free batch detection returning native `list[Detection]` directly.
+    #[pyo3(signature = (texts, mode="auto", top_k=5, candidates=None, priors=None))]
+    fn detect_batch_obj<'py>(
+        &self,
+        py: Python<'py>,
+        texts: &Bound<'py, PyAny>,
+        mode: &str,
+        top_k: usize,
+        candidates: Option<Vec<String>>,
+        priors: Option<HashMap<String, f32>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let m = parse_mode(mode)?;
+        let cand_idx = self.resolve_cands(candidates);
+        let prior_pairs = self.resolve_priors(priors);
+        let (flat, offsets) = pack_py_texts(texts)?;
+        let results = self.run_batch_indexed(py, flat, offsets, m, top_k, cand_idx, prior_pairs);
+        let mut objs: Vec<Py<Detection>> = Vec::with_capacity(results.len());
+        for r in results {
+            objs.push(Py::new(py, Detection::from_indexed(Arc::clone(&self.meta), r))?);
+        }
+        PyList::new(py, objs)
+    }
+
     /// Detect language for one string.
     /// Returns `(label, prob, is_reliable, used_stage2, top_k)`.
     #[pyo3(signature = (text, mode="auto", top_k=5, candidates=None, priors=None))]
     fn detect(
         &self,
+        py: Python<'_>,
         text: &str,
         mode: &str,
         top_k: usize,
@@ -85,75 +978,38 @@ impl NativeEngine {
         priors: Option<HashMap<String, f32>>,
     ) -> PyResult<PyDetectionTuple> {
         let m = parse_mode(mode)?;
-        let cand_idx: Option<Vec<usize>> = candidates.map(|cs| {
-            cs.iter()
-                .filter_map(|c| self.inner.label_index(c))
-                .collect()
-        });
-        let prior_pairs: Option<Vec<(usize, f32)>> = priors.map(|mp| {
-            mp.iter()
-                .filter_map(|(k, &v)| {
-                    if v > 0.0 {
-                        self.inner.label_index(k).map(|i| (i, v.ln()))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        });
-        let res = self.inner.detect(
+        let cand_idx = self.resolve_cands(candidates);
+        let prior_pairs = self.resolve_priors(priors);
+        let res = self.inner.detect_indexed(
             text,
             m,
             top_k,
             cand_idx.as_deref(),
             prior_pairs.as_deref(),
         );
-        Ok(to_py_tuple(res))
+        Ok(self.indexed_to_tuple(py, res))
     }
 
-    /// Fast batch detection releasing the Python GIL across all texts.
+    /// Fast batch detection releasing the Python GIL across all texts (parallelized with Rayon).
     #[pyo3(signature = (texts, mode="auto", top_k=5, candidates=None, priors=None))]
     fn detect_batch(
         &self,
         py: Python<'_>,
-        texts: Vec<String>,
+        texts: &Bound<'_, PyAny>,
         mode: &str,
         top_k: usize,
         candidates: Option<Vec<String>>,
         priors: Option<HashMap<String, f32>>,
     ) -> PyResult<Vec<PyDetectionTuple>> {
         let m = parse_mode(mode)?;
-        let cand_idx: Option<Vec<usize>> = candidates.map(|cs| {
-            cs.iter()
-                .filter_map(|c| self.inner.label_index(c))
-                .collect()
-        });
-        let prior_pairs: Option<Vec<(usize, f32)>> = priors.map(|mp| {
-            mp.iter()
-                .filter_map(|(k, &v)| {
-                    if v > 0.0 {
-                        self.inner.label_index(k).map(|i| (i, v.ln()))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        });
-        let results = py.allow_threads(|| {
-            texts
-                .iter()
-                .map(|t| {
-                    to_py_tuple(self.inner.detect(
-                        t,
-                        m,
-                        top_k,
-                        cand_idx.as_deref(),
-                        prior_pairs.as_deref(),
-                    ))
-                })
-                .collect()
-        });
-        Ok(results)
+        let cand_idx = self.resolve_cands(candidates);
+        let prior_pairs = self.resolve_priors(priors);
+        let (flat, offsets) = pack_py_texts(texts)?;
+        let results = self.run_batch_indexed(py, flat, offsets, m, top_k, cand_idx, prior_pairs);
+        Ok(results
+            .into_iter()
+            .map(|r| self.indexed_to_tuple(py, r))
+            .collect())
     }
 
     /// Diagnostic helper for bit-exact parity testing against Python `train.features`.
@@ -202,6 +1058,8 @@ fn extract_struct_batch_py(py: Python<'_>, texts: Vec<String>) -> Vec<Vec<f32>> 
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Candidate>()?;
+    m.add_class::<Detection>()?;
     m.add_class::<NativeEngine>()?;
     m.add_function(wrap_pyfunction!(casefold_py, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_homoglyphs_py, m)?)?;

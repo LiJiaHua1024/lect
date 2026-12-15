@@ -1,8 +1,16 @@
-//! Stage-2 native inference: Pre-resolved Length-Invariant LayerNorm Dual-Head ByteCNN with AVX2+FMA.
+//! Stage-2 native inference: Pre-resolved Length-Invariant LayerNorm Dual-Head ByteCNN
+//! with AVX2+FMA fused operators & dynamic INT8 `VPMADDUBSW` GEMM/GEMV acceleration.
 
 use crate::bundle::{LectBundle, TensorSpan};
 use crate::features::BYTE_PAD_ID;
-use crate::simd::{dot_f32, fmadd_slice, layernorm_silu_inplace, silu_inplace};
+use crate::qgemm::{
+    PackedI8Matrix, QuantizedByteEmbed, gemm_u7_i8_strided, gemv_u7_i8_bias_scale,
+};
+use crate::simd::{
+    add_bias_layernorm_silu_rows, add_res_bias_layernorm_silu_rows, dot_f32,
+    dw_conv5_silu_quantize_u7_rows, dw_conv5_silu_rows, gemv_f32_bias_scale, has_avx2_fma,
+    layernorm_f32_inplace, silu_inplace, tri_pool_rows,
+};
 use crate::stage1::f16_to_f32;
 
 /// Zero-copy mmap f32 tensor OR one-time open-decoded f16->f32 owned weight buffer.
@@ -42,30 +50,43 @@ impl WeightBuf {
     }
 }
 
-#[inline]
-fn layernorm_inplace(x: &mut [f32], w: &[f32], b: &[f32]) {
-    let n = x.len();
-    let mut sum = 0.0f32;
-    for &v in x.iter() {
-        sum += v;
+/// Dense matrix weight stored as cache-friendly packed INT8 on AVX2 CPUs (4× less RAM + faster GEMM)
+/// or portable FP32 on non-AVX2 architectures.
+pub enum DenseWeight {
+    PackedI8(PackedI8Matrix),
+    Float32(WeightBuf),
+}
+
+impl DenseWeight {
+    fn resolve_kn(bundle: &LectBundle, name: &str, k: usize, n: usize, use_i8: bool) -> Result<Self, String> {
+        let wb = WeightBuf::resolve(bundle, name)?;
+        if use_i8 {
+            Ok(Self::PackedI8(PackedI8Matrix::from_kn_f32(wb.as_slice(bundle), k, n)))
+        } else {
+            Ok(Self::Float32(wb))
+        }
     }
-    let mean = sum / (n as f32);
-    let mut var = 0.0f32;
-    for &v in x.iter() {
-        let d = v - mean;
-        var += d * d;
+
+    fn resolve_nk(bundle: &LectBundle, name: &str, n: usize, k: usize, use_i8: bool) -> Result<Self, String> {
+        let wb = WeightBuf::resolve(bundle, name)?;
+        if use_i8 {
+            Ok(Self::PackedI8(PackedI8Matrix::from_nk_f32(wb.as_slice(bundle), n, k)))
+        } else {
+            Ok(Self::Float32(wb))
+        }
     }
-    let inv_std = 1.0f32 / (var / (n as f32) + 1e-5f32).sqrt();
-    for i in 0..n {
-        x[i] = (x[i] - mean) * inv_std * w[i] + b[i];
-    }
+}
+
+pub enum EmbedTable {
+    QuantizedU7(QuantizedByteEmbed),
+    Float32(WeightBuf),
 }
 
 pub struct DilatedBlockSpans {
     pub dilation: usize,
     pub dw_w: WeightBuf,
     pub dw_b: TensorSpan,
-    pub pw_w: WeightBuf,
+    pub pw_w: DenseWeight,
     pub pw_b: TensorSpan,
     pub norm_w: TensorSpan,
     pub norm_b: TensorSpan,
@@ -73,10 +94,10 @@ pub struct DilatedBlockSpans {
 
 /// Pre-resolved Stage-2 spans cached once at engine open (zero per-call HashMap/String work).
 pub struct Stage2Spans {
-    pub embed_w: WeightBuf,
-    pub conv3_w: WeightBuf,
-    pub conv5_w: WeightBuf,
-    pub conv7_w: WeightBuf,
+    pub embed_w: EmbedTable,
+    pub conv3_w: DenseWeight,
+    pub conv5_w: DenseWeight,
+    pub conv7_w: DenseWeight,
     pub conv_b: TensorSpan,
     pub norm1_w: TensorSpan,
     pub norm1_b: TensorSpan,
@@ -85,13 +106,13 @@ pub struct Stage2Spans {
     pub attn_b: f32,
     pub proj_ln_w: TensorSpan,
     pub proj_ln_b: TensorSpan,
-    pub proj_w: WeightBuf,
+    pub proj_w: DenseWeight,
     pub proj_b: TensorSpan,
     pub struct_w: WeightBuf,
     pub struct_b: TensorSpan,
     pub trunk_ln_w: TensorSpan,
     pub trunk_ln_b: TensorSpan,
-    pub trunk_w: WeightBuf,
+    pub trunk_w: DenseWeight,
     pub trunk_b: TensorSpan,
     pub cls_w: WeightBuf,
     pub cls_b: TensorSpan,
@@ -109,26 +130,36 @@ pub struct Stage2Spans {
 
 pub struct Stage2Workspace {
     pub x_pad: Vec<f32>,
+    pub x_pad_u8: Vec<u8>,
     pub h: Vec<f32>,
     pub dw_buf: Vec<f32>,
     pub res_buf: Vec<f32>,
+    pub a_q: Vec<u8>,
+    pub a_min: Vec<f32>,
+    pub a_scale: Vec<f32>,
     pub attn_scores: Vec<f32>,
     pub pooled: Vec<f32>,
     pub trunk_in: Vec<f32>,
     pub feat: Vec<f32>,
+    pub gemv_q: Vec<u8>,
 }
 
 impl Default for Stage2Workspace {
     fn default() -> Self {
         Self {
             x_pad: Vec::with_capacity((192 + 6) * 64),
-            h: Vec::with_capacity(192 * 384),
-            dw_buf: Vec::with_capacity(192 * 384),
-            res_buf: Vec::with_capacity(192 * 384),
+            x_pad_u8: Vec::with_capacity((192 + 6) * 64),
+            h: Vec::with_capacity(192 * 480),
+            dw_buf: Vec::with_capacity(480),
+            res_buf: Vec::with_capacity(192 * 480),
+            a_q: Vec::with_capacity(192 * 480),
+            a_min: Vec::with_capacity(192),
+            a_scale: Vec::with_capacity(192),
             attn_scores: Vec::with_capacity(192),
-            pooled: Vec::with_capacity(1152),
+            pooled: Vec::with_capacity(1440),
             trunk_in: Vec::with_capacity(384),
             feat: Vec::with_capacity(320),
+            gemv_q: Vec::with_capacity(1440),
         }
     }
 }
@@ -139,6 +170,14 @@ impl Stage2Spans {
             Some(m) => m,
             None => return Ok(None),
         };
+        let use_i8 = has_avx2_fma();
+        let use_i8_stem = use_i8;
+        let e_dim = meta.byte_embed_dim;
+        let b_ch = meta.branch_channels;
+        let c_tot = b_ch * 3;
+        let struct_b = bundle.span("s2.struct_b", "f32")?;
+        let st_out_dim = struct_b.elem_len;
+
         let mut blocks = Vec::with_capacity(meta.num_dilated_blocks);
         for i in 0..meta.num_dilated_blocks {
             let dil = *meta.dilations.get(i).unwrap_or(&(1usize << (i + 1)));
@@ -146,7 +185,7 @@ impl Stage2Spans {
                 dilation: dil,
                 dw_w: WeightBuf::resolve(bundle, &format!("s2.blk{i}.dw_w"))?,
                 dw_b: bundle.span(&format!("s2.blk{i}.dw_b"), "f32")?,
-                pw_w: WeightBuf::resolve(bundle, &format!("s2.blk{i}.pw_w"))?,
+                pw_w: DenseWeight::resolve_kn(bundle, &format!("s2.blk{i}.pw_w"), c_tot, c_tot, use_i8)?,
                 pw_b: bundle.span(&format!("s2.blk{i}.pw_b"), "f32")?,
                 norm_w: bundle.span(&format!("s2.blk{i}.norm_w"), "f32")?,
                 norm_b: bundle.span(&format!("s2.blk{i}.norm_b"), "f32")?,
@@ -161,11 +200,19 @@ impl Stage2Spans {
         } else {
             (None, 0.0)
         };
+
+        let embed_wb = WeightBuf::resolve(bundle, "s2.embed_w")?;
+        let embed_w = if use_i8_stem {
+            EmbedTable::QuantizedU7(QuantizedByteEmbed::from_f32(embed_wb.as_slice(bundle)))
+        } else {
+            EmbedTable::Float32(embed_wb)
+        };
+
         Ok(Some(Self {
-            embed_w: WeightBuf::resolve(bundle, "s2.embed_w")?,
-            conv3_w: WeightBuf::resolve(bundle, "s2.conv3_w")?,
-            conv5_w: WeightBuf::resolve(bundle, "s2.conv5_w")?,
-            conv7_w: WeightBuf::resolve(bundle, "s2.conv7_w")?,
+            embed_w,
+            conv3_w: DenseWeight::resolve_kn(bundle, "s2.conv3_w", 3 * e_dim, b_ch, use_i8_stem)?,
+            conv5_w: DenseWeight::resolve_kn(bundle, "s2.conv5_w", 5 * e_dim, b_ch, use_i8_stem)?,
+            conv7_w: DenseWeight::resolve_kn(bundle, "s2.conv7_w", 7 * e_dim, b_ch, use_i8_stem)?,
             conv_b: bundle.span("s2.conv_b", "f32")?,
             norm1_w: bundle.span("s2.norm1_w", "f32")?,
             norm1_b: bundle.span("s2.norm1_b", "f32")?,
@@ -174,20 +221,26 @@ impl Stage2Spans {
             attn_b,
             proj_ln_w: bundle.span("s2.proj_ln_w", "f32")?,
             proj_ln_b: bundle.span("s2.proj_ln_b", "f32")?,
-            proj_w: WeightBuf::resolve(bundle, "s2.proj_w")?,
+            proj_w: DenseWeight::resolve_nk(bundle, "s2.proj_w", meta.cnn_out_dim, c_tot * 3, use_i8)?,
             proj_b: bundle.span("s2.proj_b", "f32")?,
             struct_w: WeightBuf::resolve(bundle, "s2.struct_w")?,
-            struct_b: bundle.span("s2.struct_b", "f32")?,
+            struct_b,
             trunk_ln_w: bundle.span("s2.trunk_ln_w", "f32")?,
             trunk_ln_b: bundle.span("s2.trunk_ln_b", "f32")?,
-            trunk_w: WeightBuf::resolve(bundle, "s2.trunk_w")?,
+            trunk_w: DenseWeight::resolve_nk(
+                bundle,
+                "s2.trunk_w",
+                meta.hidden_dim,
+                meta.cnn_out_dim + st_out_dim,
+                use_i8,
+            )?,
             trunk_b: bundle.span("s2.trunk_b", "f32")?,
             cls_w: WeightBuf::resolve(bundle, "s2.cls_w")?,
             cls_b: bundle.span("s2.cls_b", "f32")?,
             noise_w,
             noise_b,
-            byte_embed_dim: meta.byte_embed_dim,
-            branch_channels: meta.branch_channels,
+            byte_embed_dim: e_dim,
+            branch_channels: b_ch,
             cnn_out_dim: meta.cnn_out_dim,
             hidden_dim: meta.hidden_dim,
             struct_dim: bundle.header.struct_dim,
@@ -195,6 +248,293 @@ impl Stage2Spans {
             max_bytes: meta.max_bytes,
             inv_temp: 1.0 / meta.temperature,
         }))
+    }
+
+    #[inline]
+    fn run_stem(&self, bundle: &LectBundle, byte_ids: &[u16], valid_len: usize, ws: &mut Stage2Workspace) {
+        let e_dim = self.byte_embed_dim;
+        let b_ch = self.branch_channels;
+        let c_tot = b_ch * 3;
+        let h_len = valid_len * c_tot;
+        ws.h.resize(h_len, 0.0f32);
+
+        match (&self.embed_w, &self.conv3_w, &self.conv5_w, &self.conv7_w) {
+            (
+                EmbedTable::QuantizedU7(eq),
+                DenseWeight::PackedI8(c3),
+                DenseWeight::PackedI8(c5),
+                DenseWeight::PackedI8(c7),
+            ) => {
+                let x_len = (valid_len + 6) * e_dim;
+                ws.x_pad_u8.resize(x_len, eq.zero_q);
+                ws.x_pad_u8[..3 * e_dim].fill(eq.zero_q);
+                ws.x_pad_u8[(valid_len + 3) * e_dim..x_len].fill(eq.zero_q);
+                for (t, &b) in byte_ids.iter().enumerate().take(valid_len) {
+                    let bid = b as usize;
+                    ws.x_pad_u8[(t + 3) * e_dim..(t + 4) * e_dim]
+                        .copy_from_slice(&eq.table_q[bid * e_dim..(bid + 1) * e_dim]);
+                }
+                let a_min = eq.a_min;
+                let a_sc = eq.a_scale;
+                unsafe {
+                    gemm_u7_i8_strided(
+                        valid_len,
+                        ws.x_pad_u8.as_ptr().add(2 * e_dim),
+                        e_dim,
+                        &a_min,
+                        &a_sc,
+                        0,
+                        c3,
+                        ws.h.as_mut_ptr(),
+                        c_tot,
+                    );
+                    gemm_u7_i8_strided(
+                        valid_len,
+                        ws.x_pad_u8.as_ptr().add(e_dim),
+                        e_dim,
+                        &a_min,
+                        &a_sc,
+                        0,
+                        c5,
+                        ws.h.as_mut_ptr().add(b_ch),
+                        c_tot,
+                    );
+                    gemm_u7_i8_strided(
+                        valid_len,
+                        ws.x_pad_u8.as_ptr(),
+                        e_dim,
+                        &a_min,
+                        &a_sc,
+                        0,
+                        c7,
+                        ws.h.as_mut_ptr().add(2 * b_ch),
+                        c_tot,
+                    );
+                }
+            }
+            (
+                EmbedTable::Float32(ew),
+                DenseWeight::Float32(c3),
+                DenseWeight::Float32(c5),
+                DenseWeight::Float32(c7),
+            ) => {
+                let embed_w = ew.as_slice(bundle);
+                let conv3_w = c3.as_slice(bundle);
+                let conv5_w = c5.as_slice(bundle);
+                let conv7_w = c7.as_slice(bundle);
+                let x_len = (valid_len + 6) * e_dim;
+                ws.x_pad.resize(x_len, 0.0f32);
+                ws.x_pad[..3 * e_dim].fill(0.0);
+                ws.x_pad[(valid_len + 3) * e_dim..x_len].fill(0.0);
+                for (t, &b) in byte_ids.iter().enumerate().take(valid_len) {
+                    let bid = b as usize;
+                    ws.x_pad[(t + 3) * e_dim..(t + 4) * e_dim]
+                        .copy_from_slice(&embed_w[bid * e_dim..(bid + 1) * e_dim]);
+                }
+                unsafe {
+                    matrixmultiply::sgemm(
+                        valid_len,
+                        3 * e_dim,
+                        b_ch,
+                        1.0,
+                        ws.x_pad.as_ptr().add(2 * e_dim),
+                        e_dim as isize,
+                        1,
+                        conv3_w.as_ptr(),
+                        b_ch as isize,
+                        1,
+                        0.0,
+                        ws.h.as_mut_ptr(),
+                        c_tot as isize,
+                        1,
+                    );
+                    matrixmultiply::sgemm(
+                        valid_len,
+                        5 * e_dim,
+                        b_ch,
+                        1.0,
+                        ws.x_pad.as_ptr().add(e_dim),
+                        e_dim as isize,
+                        1,
+                        conv5_w.as_ptr(),
+                        b_ch as isize,
+                        1,
+                        0.0,
+                        ws.h.as_mut_ptr().add(b_ch),
+                        c_tot as isize,
+                        1,
+                    );
+                    matrixmultiply::sgemm(
+                        valid_len,
+                        7 * e_dim,
+                        b_ch,
+                        1.0,
+                        ws.x_pad.as_ptr(),
+                        e_dim as isize,
+                        1,
+                        conv7_w.as_ptr(),
+                        b_ch as isize,
+                        1,
+                        0.0,
+                        ws.h.as_mut_ptr().add(2 * b_ch),
+                        c_tot as isize,
+                        1,
+                    );
+                }
+            }
+            _ => unreachable!("Stem embed and conv weights share quantization mode"),
+        }
+    }
+
+    #[inline]
+    fn run_dw_and_pw(
+        &self,
+        bundle: &LectBundle,
+        blk: &DilatedBlockSpans,
+        valid_len: usize,
+        c_tot: usize,
+        ws: &mut Stage2Workspace,
+    ) {
+        let dw_w = blk.dw_w.as_slice(bundle);
+        let dw_b = bundle.slice_f32(blk.dw_b);
+        let h_len = valid_len * c_tot;
+        match &blk.pw_w {
+            DenseWeight::PackedI8(pm) => {
+                // Fused L1-pinned dw_conv5 + SiLU + u7 quantization (zero 368 KB dw_buf L2 round-trip!)
+                dw_conv5_silu_quantize_u7_rows(
+                    &ws.h[..h_len],
+                    dw_w,
+                    dw_b,
+                    valid_len,
+                    c_tot,
+                    pm.k_pad,
+                    blk.dilation,
+                    &mut ws.dw_buf,
+                    &mut ws.a_q,
+                    &mut ws.a_min,
+                    &mut ws.a_scale,
+                );
+                unsafe {
+                    gemm_u7_i8_strided(
+                        valid_len,
+                        ws.a_q.as_ptr(),
+                        pm.k_pad,
+                        ws.a_min.as_ptr(),
+                        ws.a_scale.as_ptr(),
+                        1,
+                        pm,
+                        ws.res_buf.as_mut_ptr(),
+                        c_tot,
+                    );
+                }
+            }
+            DenseWeight::Float32(wb) => {
+                ws.dw_buf.resize(h_len, 0.0f32);
+                dw_conv5_silu_rows(
+                    &ws.h[..h_len],
+                    dw_w,
+                    dw_b,
+                    &mut ws.dw_buf[..h_len],
+                    valid_len,
+                    c_tot,
+                    blk.dilation,
+                );
+                let w = wb.as_slice(bundle);
+                unsafe {
+                    matrixmultiply::sgemm(
+                        valid_len,
+                        c_tot,
+                        c_tot,
+                        1.0,
+                        ws.dw_buf.as_ptr(),
+                        c_tot as isize,
+                        1,
+                        w.as_ptr(),
+                        c_tot as isize,
+                        1,
+                        0.0,
+                        ws.res_buf.as_mut_ptr(),
+                        c_tot as isize,
+                        1,
+                    );
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn run_head(
+        &self,
+        bundle: &LectBundle,
+        struct_feats: &[f32],
+        c_tot: usize,
+        ws: &mut Stage2Workspace,
+        out_logits: &mut Vec<f32>,
+    ) -> Option<f32> {
+        let proj_ln_w = bundle.slice_f32(self.proj_ln_w);
+        let proj_ln_b = bundle.slice_f32(self.proj_ln_b);
+        let proj_b = bundle.slice_f32(self.proj_b);
+        let struct_w = self.struct_w.as_slice(bundle);
+        let struct_b = bundle.slice_f32(self.struct_b);
+        let trunk_ln_w = bundle.slice_f32(self.trunk_ln_w);
+        let trunk_ln_b = bundle.slice_f32(self.trunk_ln_b);
+        let trunk_b = bundle.slice_f32(self.trunk_b);
+        let cls_w = self.cls_w.as_slice(bundle);
+        let cls_b = bundle.slice_f32(self.cls_b);
+
+        layernorm_f32_inplace(&mut ws.pooled[..c_tot * 3], proj_ln_w, proj_ln_b);
+        let st_out_dim = struct_b.len();
+        ws.trunk_in.resize(self.cnn_out_dim + st_out_dim, 0.0f32);
+        match &self.proj_w {
+            DenseWeight::PackedI8(pm) => {
+                gemv_u7_i8_bias_scale(
+                    &ws.pooled[..c_tot * 3],
+                    pm,
+                    proj_b,
+                    &mut ws.trunk_in[..self.cnn_out_dim],
+                    1.0,
+                    &mut ws.gemv_q,
+                );
+            }
+            DenseWeight::Float32(wb) => {
+                gemv_f32_bias_scale(
+                    &ws.pooled[..c_tot * 3],
+                    wb.as_slice(bundle),
+                    proj_b,
+                    &mut ws.trunk_in[..self.cnn_out_dim],
+                    1.0,
+                );
+            }
+        }
+        gemv_f32_bias_scale(
+            &struct_feats[..self.struct_dim],
+            struct_w,
+            struct_b,
+            &mut ws.trunk_in[self.cnn_out_dim..self.cnn_out_dim + st_out_dim],
+            1.0,
+        );
+        silu_inplace(&mut ws.trunk_in);
+
+        layernorm_f32_inplace(&mut ws.trunk_in, trunk_ln_w, trunk_ln_b);
+        ws.feat.resize(self.hidden_dim, 0.0f32);
+        match &self.trunk_w {
+            DenseWeight::PackedI8(pm) => {
+                gemv_u7_i8_bias_scale(&ws.trunk_in, pm, trunk_b, &mut ws.feat, 1.0, &mut ws.gemv_q);
+            }
+            DenseWeight::Float32(wb) => {
+                gemv_f32_bias_scale(&ws.trunk_in, wb.as_slice(bundle), trunk_b, &mut ws.feat, 1.0);
+            }
+        }
+        silu_inplace(&mut ws.feat);
+
+        out_logits.resize(self.num_classes, 0.0f32);
+        gemv_f32_bias_scale(&ws.feat, cls_w, cls_b, out_logits, self.inv_temp);
+
+        self.noise_w.map(|nw_sp| {
+            let nw = bundle.slice_f32(nw_sp);
+            let nl = dot_f32(&ws.feat, nw) + self.noise_b;
+            1.0f32 / (1.0f32 + (-nl.clamp(-20.0, 20.0)).exp())
+        })
     }
 
     pub fn forward(
@@ -205,245 +545,54 @@ impl Stage2Spans {
         ws: &mut Stage2Workspace,
         out_logits: &mut Vec<f32>,
     ) -> Option<f32> {
-        let e_dim = self.byte_embed_dim;
-        let b_ch = self.branch_channels;
-        let c_tot = b_ch * 3;
+        let c_tot = self.branch_channels * 3;
         let valid_len = byte_ids.iter().take_while(|&&b| b != BYTE_PAD_ID).count();
-
-        ws.pooled.clear();
         ws.pooled.resize(c_tot * 3, 0.0f32);
 
         if valid_len > 0 {
-            let embed_w = self.embed_w.as_slice(bundle);
-            let conv3_w = self.conv3_w.as_slice(bundle);
-            let conv5_w = self.conv5_w.as_slice(bundle);
-            let conv7_w = self.conv7_w.as_slice(bundle);
             let conv_b = bundle.slice_f32(self.conv_b);
             let norm1_w = bundle.slice_f32(self.norm1_w);
             let norm1_b = bundle.slice_f32(self.norm1_b);
             let attn_w = bundle.slice_f32(self.attn_w);
+            let h_len = valid_len * c_tot;
 
-            // 1. Zero-padded embedding lookup
-            ws.x_pad.clear();
-            ws.x_pad.resize((valid_len + 6) * e_dim, 0.0f32);
-            for (t, &b) in byte_ids.iter().enumerate().take(valid_len) {
-                let bid = b as usize;
-                let src = &embed_w[bid * e_dim..(bid + 1) * e_dim];
-                let dst = &mut ws.x_pad[(t + 3) * e_dim..(t + 4) * e_dim];
-                dst.copy_from_slice(src);
-            }
-
-            // 2. Multi-scale conv3/conv5/conv7 via strided zero-copy sgemm
-            ws.h.clear();
-            ws.h.resize(valid_len * c_tot, 0.0f32);
-            unsafe {
-                matrixmultiply::sgemm(
-                    valid_len,
-                    3 * e_dim,
-                    b_ch,
-                    1.0,
-                    ws.x_pad.as_ptr().add(2 * e_dim),
-                    e_dim as isize,
-                    1,
-                    conv3_w.as_ptr(),
-                    b_ch as isize,
-                    1,
-                    0.0,
-                    ws.h.as_mut_ptr(),
-                    c_tot as isize,
-                    1,
-                );
-                matrixmultiply::sgemm(
-                    valid_len,
-                    5 * e_dim,
-                    b_ch,
-                    1.0,
-                    ws.x_pad.as_ptr().add(e_dim),
-                    e_dim as isize,
-                    1,
-                    conv5_w.as_ptr(),
-                    b_ch as isize,
-                    1,
-                    0.0,
-                    ws.h.as_mut_ptr().add(b_ch),
-                    c_tot as isize,
-                    1,
-                );
-                matrixmultiply::sgemm(
-                    valid_len,
-                    7 * e_dim,
-                    b_ch,
-                    1.0,
-                    ws.x_pad.as_ptr(),
-                    e_dim as isize,
-                    1,
-                    conv7_w.as_ptr(),
-                    b_ch as isize,
-                    1,
-                    0.0,
-                    ws.h.as_mut_ptr().add(2 * b_ch),
-                    c_tot as isize,
-                    1,
-                );
-            }
-
-            for t in 0..valid_len {
-                let row = &mut ws.h[t * c_tot..(t + 1) * c_tot];
-                for c in 0..c_tot {
-                    row[c] += conv_b[c];
-                }
-                layernorm_silu_inplace(row, norm1_w, norm1_b);
-            }
+            // 1-2. Stem embed + conv3/5/7 + fused bias/LN/SiLU
+            self.run_stem(bundle, byte_ids, valid_len, ws);
+            add_bias_layernorm_silu_rows(&mut ws.h[..h_len], valid_len, c_tot, conv_b, norm1_w, norm1_b);
 
             // 3. Stacked residual dilated depthwise-separable conv blocks
-            ws.dw_buf.resize(valid_len * c_tot, 0.0f32);
-            ws.res_buf.resize(valid_len * c_tot, 0.0f32);
+            ws.res_buf.resize(h_len, 0.0f32);
             for blk in &self.blocks {
-                let dw_w = blk.dw_w.as_slice(bundle);
-                let dw_b = bundle.slice_f32(blk.dw_b);
-                let pw_w = blk.pw_w.as_slice(bundle);
                 let pw_b = bundle.slice_f32(blk.pw_b);
                 let norm_w = bundle.slice_f32(blk.norm_w);
                 let norm_b = bundle.slice_f32(blk.norm_b);
-                let dil = blk.dilation as isize;
 
-                for t in 0..valid_len {
-                    let dst = &mut ws.dw_buf[t * c_tot..(t + 1) * c_tot];
-                    dst.copy_from_slice(dw_b);
-                    for j in 0..5usize {
-                        let src_t = (t as isize) + ((j as isize) - 2) * dil;
-                        if src_t >= 0 && (src_t as usize) < valid_len {
-                            let s_row = &ws.h[(src_t as usize) * c_tot..((src_t as usize) + 1) * c_tot];
-                            let w_row = &dw_w[j * c_tot..(j + 1) * c_tot];
-                            fmadd_slice(dst, s_row, w_row);
-                        }
-                    }
-                    silu_inplace(dst);
-                }
-
-                unsafe {
-                    matrixmultiply::sgemm(
-                        valid_len,
-                        c_tot,
-                        c_tot,
-                        1.0,
-                        ws.dw_buf.as_ptr(),
-                        c_tot as isize,
-                        1,
-                        pw_w.as_ptr(),
-                        c_tot as isize,
-                        1,
-                        0.0,
-                        ws.res_buf.as_mut_ptr(),
-                        c_tot as isize,
-                        1,
-                    );
-                }
-
-                for t in 0..valid_len {
-                    let h_row = &mut ws.h[t * c_tot..(t + 1) * c_tot];
-                    let r_row = &ws.res_buf[t * c_tot..(t + 1) * c_tot];
-                    for c in 0..c_tot {
-                        h_row[c] += r_row[c] + pw_b[c];
-                    }
-                    layernorm_silu_inplace(h_row, norm_w, norm_b);
-                }
+                self.run_dw_and_pw(bundle, blk, valid_len, c_tot, ws);
+                add_res_bias_layernorm_silu_rows(
+                    &mut ws.h[..h_len],
+                    &ws.res_buf[..h_len],
+                    valid_len,
+                    c_tot,
+                    pw_b,
+                    norm_w,
+                    norm_b,
+                );
             }
 
-            // 4. Masked Mean + Max + Attention tri-pooling
-            let (mean_p, rest) = ws.pooled.split_at_mut(c_tot);
-            let (max_p, attn_p) = rest.split_at_mut(c_tot);
-            max_p.fill(f32::NEG_INFINITY);
-
-            ws.attn_scores.clear();
-            ws.attn_scores.reserve(valid_len);
-            let mut max_sc = f32::NEG_INFINITY;
-            for t in 0..valid_len {
-                let row = &ws.h[t * c_tot..(t + 1) * c_tot];
-                for c in 0..c_tot {
-                    let v = row[c];
-                    mean_p[c] += v;
-                    if v > max_p[c] {
-                        max_p[c] = v;
-                    }
-                }
-                let sc = dot_f32(row, attn_w) + self.attn_b;
-                if sc > max_sc {
-                    max_sc = sc;
-                }
-                ws.attn_scores.push(sc);
-            }
-            let inv_l = 1.0f32 / (valid_len as f32);
-            for v in mean_p.iter_mut() {
-                *v *= inv_l;
-            }
-            let mut sum_exp = 0.0f32;
-            for sc in ws.attn_scores.iter_mut() {
-                *sc = (*sc - max_sc).exp();
-                sum_exp += *sc;
-            }
-            let inv_exp = 1.0f32 / sum_exp;
-            for t in 0..valid_len {
-                let w = ws.attn_scores[t] * inv_exp;
-                let row = &ws.h[t * c_tot..(t + 1) * c_tot];
-                for c in 0..c_tot {
-                    attn_p[c] += row[c] * w;
-                }
-            }
+            // 4. Fused AVX2 Mean + Max + Attention tri-pooling
+            tri_pool_rows(
+                &ws.h[..h_len],
+                attn_w,
+                self.attn_b,
+                valid_len,
+                c_tot,
+                &mut ws.attn_scores,
+                &mut ws.pooled[..c_tot * 3],
+            );
+        } else {
+            ws.pooled[..c_tot * 3].fill(0.0);
         }
 
-        // 5. Encoder proj + Struct proj + Trunk + Classifier + Noise Head (AVX2 dot + SiLU)
-        let proj_ln_w = bundle.slice_f32(self.proj_ln_w);
-        let proj_ln_b = bundle.slice_f32(self.proj_ln_b);
-        let proj_w = self.proj_w.as_slice(bundle);
-        let proj_b = bundle.slice_f32(self.proj_b);
-        let struct_w = self.struct_w.as_slice(bundle);
-        let struct_b = bundle.slice_f32(self.struct_b);
-        let trunk_ln_w = bundle.slice_f32(self.trunk_ln_w);
-        let trunk_ln_b = bundle.slice_f32(self.trunk_ln_b);
-        let trunk_w = self.trunk_w.as_slice(bundle);
-        let trunk_b = bundle.slice_f32(self.trunk_b);
-        let cls_w = self.cls_w.as_slice(bundle);
-        let cls_b = bundle.slice_f32(self.cls_b);
-
-        layernorm_inplace(&mut ws.pooled, proj_ln_w, proj_ln_b);
-        let st_out_dim = struct_b.len();
-        ws.trunk_in.clear();
-        ws.trunk_in.resize(self.cnn_out_dim + st_out_dim, 0.0f32);
-        let p_in = c_tot * 3;
-        for o in 0..self.cnn_out_dim {
-            let row = &proj_w[o * p_in..(o + 1) * p_in];
-            ws.trunk_in[o] = dot_f32(&ws.pooled, row) + proj_b[o];
-        }
-        let st_in = &struct_feats[..self.struct_dim];
-        for o in 0..st_out_dim {
-            let row = &struct_w[o * self.struct_dim..(o + 1) * self.struct_dim];
-            ws.trunk_in[self.cnn_out_dim + o] = dot_f32(st_in, row) + struct_b[o];
-        }
-        silu_inplace(&mut ws.trunk_in);
-
-        layernorm_inplace(&mut ws.trunk_in, trunk_ln_w, trunk_ln_b);
-        ws.feat.clear();
-        ws.feat.resize(self.hidden_dim, 0.0f32);
-        let t_in_dim = ws.trunk_in.len();
-        for o in 0..self.hidden_dim {
-            let row = &trunk_w[o * t_in_dim..(o + 1) * t_in_dim];
-            ws.feat[o] = dot_f32(&ws.trunk_in, row) + trunk_b[o];
-        }
-        silu_inplace(&mut ws.feat);
-
-        out_logits.clear();
-        out_logits.resize(self.num_classes, 0.0f32);
-        let h_dim = self.hidden_dim;
-        for c in 0..self.num_classes {
-            let row = &cls_w[c * h_dim..(c + 1) * h_dim];
-            out_logits[c] = (dot_f32(&ws.feat, row) + cls_b[c]) * self.inv_temp;
-        }
-
-        self.noise_w.map(|nw_sp| {
-            let nw = bundle.slice_f32(nw_sp);
-            let nl = dot_f32(&ws.feat, nw) + self.noise_b;
-            1.0f32 / (1.0f32 + (-nl.clamp(-20.0, 20.0)).exp())
-        })
+        self.run_head(bundle, struct_feats, c_tot, ws, out_logits)
     }
 }

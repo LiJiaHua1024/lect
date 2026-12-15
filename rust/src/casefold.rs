@@ -32,6 +32,62 @@ pub fn casefold_into(input: &str, out: &mut String) {
     }
 }
 
+/// Fused Python `str.casefold()` + whitespace collapse + trim directly into `Vec<char>`.
+/// Eliminates the intermediate UTF-8 `cf_buf` copy on non-ASCII inputs.
+pub fn casefold_collapse_ws_into(input: &str, out: &mut Vec<char>) {
+    out.clear();
+    let mut in_ws = true;
+    for c in input.chars() {
+        if c.is_ascii() {
+            if is_py_whitespace(c) {
+                if !in_ws {
+                    out.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push(c.to_ascii_lowercase());
+                in_ws = false;
+            }
+            continue;
+        }
+        if is_py_whitespace(c) {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+            continue;
+        }
+        if let Some(special) = casefold_override(c) {
+            for sc in special.chars() {
+                if is_py_whitespace(sc) {
+                    if !in_ws {
+                        out.push(' ');
+                        in_ws = true;
+                    }
+                } else {
+                    out.push(sc);
+                    in_ws = false;
+                }
+            }
+        } else {
+            for lc in c.to_lowercase() {
+                if is_py_whitespace(lc) {
+                    if !in_ws {
+                        out.push(' ');
+                        in_ws = true;
+                    }
+                } else {
+                    out.push(lc);
+                    in_ws = false;
+                }
+            }
+        }
+    }
+    if out.last() == Some(&' ') {
+        out.pop();
+    }
+}
+
 #[inline]
 fn casefold_override(c: char) -> Option<&'static str> {
     match c as u32 {

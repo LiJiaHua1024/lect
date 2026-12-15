@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from lect._core import NativeEngine
@@ -120,10 +120,11 @@ class Detector:
     ) -> Detection:
         """Identify the language/script of `text`."""
         m = mode or self._default_mode
+        if candidates is None and priors is None:
+            return self._engine.detect_obj(text, m, top_k)
         cands = self._resolver.resolve_candidates(candidates) if candidates is not None else None
         pr = self._resolver.resolve_priors(priors) if priors is not None else None
-        raw = self._engine.detect(text, mode=m, top_k=top_k, candidates=cands, priors=pr)
-        return Detection.from_core(raw)
+        return self._engine.detect_obj(text, m, top_k, cands, pr)
 
     def detect_top_k(
         self,
@@ -139,19 +140,20 @@ class Detector:
 
     def detect_batch(
         self,
-        texts: Sequence[str],
+        texts: Iterable[str],
         *,
         mode: Mode | None = None,
         top_k: int = 5,
         candidates: Sequence[str] | None = None,
         priors: Mapping[str, float] | None = None,
     ) -> list[Detection]:
-        """Identify languages for a batch of strings in native Rust with the Python GIL released."""
+        """Identify languages for a batch of strings in native Rust with multi-core Rayon & GIL released."""
         m = mode or self._default_mode
+        if candidates is None and priors is None:
+            return self._engine.detect_batch_obj(texts, m, top_k)
         cands = self._resolver.resolve_candidates(candidates) if candidates is not None else None
         pr = self._resolver.resolve_priors(priors) if priors is not None else None
-        raw_list = self._engine.detect_batch(list(texts), mode=m, top_k=top_k, candidates=cands, priors=pr)
-        return [Detection.from_core(r) for r in raw_list]
+        return self._engine.detect_batch_obj(texts, m, top_k, cands, pr)
 
 
 def default_detector() -> Detector:
@@ -189,7 +191,7 @@ def detect_top_k(
 
 
 def detect_batch(
-    texts: Sequence[str],
+    texts: Iterable[str],
     *,
     mode: Mode = "auto",
     top_k: int = 5,

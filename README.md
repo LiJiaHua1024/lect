@@ -17,19 +17,20 @@ Mainstream open-source LID libraries force an uncomfortable trade-off:
 - Fast dictionary / n-gram libraries (`eld`, `fastText`, `py3langid`) drop to **0%** on informal romanizations (`ni zai gan ma`, `chotto matte kudasai`, `bhai kal milte hain`), confuse short chats across close varieties, or lack reliable low-FPR noise/code abstention.
 - Heavy or broad models (`lingua` ~1.37 GB RAM / ~1.6 ms long, `GlotLID` 745 MB RAM, `OpenLID` 1.2 GB RAM) carry steep memory and latency footprints while still missing East/SE Asian romanizations or dropping sharply on 1–10 character inputs.
 
-`lect` uses a **two-stage orthogonal neural cascade** compiled into a zero-dependency Rust extension (`PyO3` + `memmap2` + runtime AVX2/FMA SIMD):
+`lect` uses a **two-stage orthogonal neural cascade** compiled into a zero-dependency Rust extension (`PyO3` + `memmap2` + `rayon` + runtime AVX2/FMA/F16C SIMD with dynamic `u7×i8` INT8 microkernels and portable FP32 fallbacks on ARM64 / non-AVX2 CPUs):
 
-- **Stage-1 (`HashLinear UINT4`, 28.2 MB)**: Block-16 AVX2+FMA asymmetric 4-bit quantized `1M × 48` multi-granularity CRC32 word/char/unigram hash table + UTS #39 mixed-script homoglyph skeleton restoration + 50-dim Unicode structural vector -> calibrated logits in **~12.2 µs** (short) / **~31.3 µs** (long). Fits inside a 32 MB L3 cache; ~72.5% of clean prose exits immediately at Stage-1.
-- **Stage-2 (`FP16 KD Dual-Head ByteCNN`, 3.17 MB on disk)**: Length-invariant multi-scale UTF-8 byte 1D-CNN (`k=3,5,7` + 3 stacked dilated depthwise-separable blocks `[2,4,8]` + tri-pooling + single/multi-space antspeak auto-collapse) distilled from a 278M cross-architecture ensemble teacher with online word-boundary cropping and weight EMA, plus a dedicated binary noise/OOD head triggered only on short, ambiguous, noisy, or non-prose inputs.
+- **Stage-1 (`HashLinear UINT4`, 28.2 MB)**: Register-pinned AVX2+FMA+F16C asymmetric 4-bit quantized `1M × 48` multi-granularity Slice-by-4 CRC32 hash table + UTS #39 mixed-script homoglyph skeleton restoration + single-pass 50-dim Unicode structural vector + L1-resident INT8 MLP -> calibrated logits in **~3.8 µs** (short) / **~11.6 µs** (long) via Python `lect.detect(mode="fast")` (**1.87M lines/s** batch on 6C/12T). Fits inside a 32 MB L3 cache; ~72.5% of clean prose exits immediately at Stage-1.
+- **Stage-2 (`FP16 KD Dual-Head ByteCNN`, 3.17 MB on disk)**: Length-invariant multi-scale UTF-8 byte 1D-CNN (`k=3,5,7` + 3 stacked dilated depthwise-separable blocks `[2,4,8]` + tri-pooling + single/multi-space antspeak auto-collapse) distilled from a 278M cross-architecture ensemble teacher with online word-boundary cropping and weight EMA, accelerated via fused AVX2 ops and saturation-free `u7×i8` `VPMADDUBSW` GEMM (262 GOPS/s on Zen 3), plus a dedicated binary noise/OOD head triggered only on short, ambiguous, noisy, or non-prose inputs.
 
-| Footprint (`lect` default cascade) | Value |
+| Footprint (`lect` default cascade, Ryzen 5 5600X AVX2) | Value |
 | :--- | :--- |
 | Runtime Python dependencies | **0** (no PyTorch, ONNX Runtime, or NumPy) |
-| Wheel size (`cp310-abi3`, Python ≥ 3.10) | **~350–420 KB** |
+| Wheel size (`cp310-abi3`, Python ≥ 3.10) | **~400–550 KB** |
 | Model bundle on disk | **31.41 MB** (`28.22 MB` fast Stage-1-only variant) |
-| Net RAM (`mmap` zero-copy) | **37.2 MB** (`26.0 MB` fast mode) |
-| Cold load time | **8.9 ms** (`5.5 ms` fast mode) |
-| Single-thread latency (short / long P50) | **15.4 µs / 39.9 µs** (`12.2 / 31.3 µs` fast mode) |
+| Net RAM (`mmap` zero-copy + packed INT8 S2) | **31.4 MB** (`26.0 MB` fast mode) |
+| Cold load time | **16.3 ms** (`5.2 ms` fast mode) |
+| Python `lect.detect()` P50 (short / long) | **5.8 µs / 18.3 µs** (`3.8 µs / 11.6 µs` fast mode) |
+| Multi-core `lect.detect_batch()` throughput | **118k lines/s** (`1.87M lines/s` fast short · `520k lines/s` fast long) |
 | Supported classes | **122** (95 native + 25 informal romanizations + `zxx`/`und`) |
 
 ## Installation
@@ -82,10 +83,10 @@ res = lect.detect("ok", candidates=["en", "ja"], priors={"ja": 0.9, "en": 0.1})
 # Top-k candidates
 top3 = lect.detect_top_k("Guten Morgen, wie geht es dir?", k=3)
 
-# High-throughput batch inference (releases Python GIL inside Rust)
+# High-throughput batch inference (multi-core Rayon, Python GIL released)
 results = lect.detect_batch(["hello world", "chotto matte kudasai", "kevin71@hotmail.com"])
 
-# Ultra-fast Stage-1-only mode (~12 us P50)
+# Ultra-fast Stage-1-only mode (~3.8 us P50 single / 1.87M lines/s batch)
 fast_res = lect.detect("Bonjour tout le monde", mode="fast")
 ```
 
@@ -124,8 +125,8 @@ Evaluated in isolated single-thread CPU subprocesses across 8 tracks (42 subtrac
 | `openlid_v3` | 195 | 98.8% / 98.6% | 83.2% / 83.8% | 87.6% / 85.3% | 57.8% | 0.071 |
 | `glotlid_v4` | 2401 | **98.9%** / 98.7% | 88.5% / 89.3% | 93.0% / 90.2% | 69.9% | 0.020 |
 | `py3langid` | 140 | 98.5% / 98.1% | 87.5% / 87.3% | 91.0% / 89.3% | 66.9% | 0.091 |
-| `lect` (`fast`) | 122 | 98.9% / 98.7% | 91.0% / 91.5% | 94.4% / 93.7% | 80.2% | **0.016** |
-| **`lect` (`auto`)** | **122** | **98.9% / 98.7%** | **91.3%** / 92.4% | 94.7% / 94.0% | 81.0% | **0.018** |
+| `lect` (`fast`) | 122 | 98.9% / 98.7% | 90.9% / 91.5% | 94.5% / 93.7% | 80.2% | **0.016** |
+| **`lect` (`auto`)** | **122** | **98.8% / 98.7%** | **91.5%** / 92.4% | 94.7% / 94.0% | 81.0% | **0.019** |
 
 ### 2. Romanization, Orthography, Code-Switching, Noise & Priors
 
@@ -137,8 +138,8 @@ Evaluated in isolated single-thread CPU subprocesses across 8 tracks (42 subtrac
 | `openlid_v3` | 1.3% [1.0%] | 66.5% | 60.3% | 0.531 | 35.9% / 58.8% | 64.8% |
 | `glotlid_v4` | 49.1% [59.2%] | 78.1% | 76.8% | 0.780 | 69.6% / 85.8% | 81.6% |
 | `py3langid` | 0.0% [0.0%] | 68.0% | 61.0% | 0.900 | 87.4% / 97.9% | 73.0% |
-| `lect` (`fast`) | 59.7% [64.8%] | 90.5% | 87.9% | 0.919 | **97.4%** / 97.5% | 88.0% |
-| **`lect` (`auto`)** | **61.6% [66.3%]** | **92.0%** | **92.8%** | **0.968** | 97.1% / **97.5%** | **89.0%** |
+| `lect` (`fast`) | 59.8% [64.9%] | 90.6% | 87.9% | 0.921 | **97.6%** / **97.8%** | 88.2% |
+| **`lect` (`auto`)** | **61.8% [66.3%]** | **92.0%** | **92.6%** | **0.968** | 97.1% / 97.4% | **89.2%** |
 
 ### 3. Untouched Blind Third-Party Benchmarks (`463,864` Samples)
 
@@ -146,11 +147,11 @@ Never used for training, decontamination, or hyperparameter tuning:
 
 | External Suite | Home-Turf / SOTA Reference | `lect v0.4 fast` (28.2 MB) | **`lect v0.4 auto` (31.4 MB)** |
 | :--- | :--- | :---: | :---: |
-| **`lingua` Official 75-Lang** (`225,000` rows: sent / pairs / words) | `lingua-high` (1,370 MB RAM): **86.42%** *(96.04 / 88.95 / 74.26)* | **86.50%** *(75L)* / 85.24% *(122L)* | **86.97%** *(75L: **97.12 / 88.99 / 74.79**)* / **85.93%** *(122L)* |
+| **`lingua` Official 75-Lang** (`225,000` rows: sent / pairs / words) | `lingua-high` (1,370 MB RAM): **86.42%** *(96.04 / 88.95 / 74.26)* | **86.50%** *(75L)* / 85.22% *(122L)* | **86.97%** *(75L: **97.13 / 88.98 / 74.81**)* / **85.94%** *(122L)* |
 | **`papluca` HF #1 LID** (`10,000` rows, 20 langs) | `glotlid_v4` (745 MB): 99.48% · `xlm-r` (1.1 GB): 99.60% | 99.45% *(122L)* | **99.57%** *(20L)* / **99.50%** *(122L open-set)* |
-| **`eld` Official 5-Suite** (`228,864` rows: tweets / big / sent / pairs / words) | `eldc v3` (60L home turf): **94.69%** *(big 99.32 / sent 98.96)* | **94.06%** *(60L)* / 92.69% *(122L)* | **94.27%** *(60L: big **99.55** / sent **99.35** / 1w 79.83)* / **93.02%** *(122L)* |
+| **`eld` Official 5-Suite** (`228,864` rows: tweets / big / sent / pairs / words) | `eldc v3` (60L home turf): **94.69%** *(big 99.32 / sent 98.96)* | **94.06%** *(60L)* / 92.69% *(122L)* | **94.28%** *(60L: big **99.55** / sent **99.36** / 1w 79.86)* / **93.03%** *(122L)* |
 
-### 4. Single-Thread CPU Footprint
+### 4. Single-Thread CPU Footprint (`LectBench` Adapter, Ryzen 5 5600X)
 
 | Model | Disk (MB) | Net RAM (MB) | Short P50 / P95 (µs) | Long P50 / P95 (µs) |
 | :--- | ---: | ---: | :---: | :---: |
@@ -160,8 +161,8 @@ Never used for training, decontamination, or hyperparameter tuning:
 | `openlid_v3` | 1,175.47 | 1,223.9 | 73.0 / 112.6 | 358.6 / 497.7 |
 | `glotlid_v4` | 744.94 | 761.3 | 158.7 / 242.0 | 340.8 / 489.4 |
 | `py3langid` | 4.37 | 73.1 | 66.2 / 90.4 | 217.4 / 339.2 |
-| **`lect` (`fast`)** | **28.22** | **26.0** | **12.2 / 17.6** | **31.3 / 42.0** |
-| **`lect` (`auto`)** | **31.41** | **37.2** | **15.4 / 696.8** | **39.9 / 3,757.0** |
+| **`lect` (`fast`, `v0.4.1`)** | **28.22** | **26.0** | **5.6 / 8.7** *(API: **3.8 µs**)* | **17.4 / 30.7** *(API: **11.6 µs**)* |
+| **`lect` (`auto`, `v0.4.1`)** | **31.41** | **31.4** | **7.2 / 253.2** *(API: **5.8 µs**)* | **18.9 / 1,658.5** *(API: **18.3 µs**)* |
 
 ![Accuracy vs. Length](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/v04_length_full.png)
 ![Noise Abstention Partial ROC](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/v04_roc_full.png)

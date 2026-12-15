@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Literal
+
+from lect._core import Candidate, Detection
 
 Mode = Literal["auto", "fast", "accurate", "stage2"]
 
@@ -140,58 +141,12 @@ def split_label(label: str) -> tuple[str, str]:
     return label, "Zyyy"
 
 
-@dataclass(frozen=True, slots=True)
-class Candidate:
-    """Single ranked language candidate with calibrated probability."""
-
-    label: str
-    language: str
-    script: str
-    prob: float
-    iso639_1: str | None = None
-    is_romanized: bool = False
-
-    @classmethod
-    def from_raw(cls, label: str, prob: float) -> Candidate:
-        lang, script = split_label(label)
-        return cls(
-            label=label,
-            language=lang,
-            script=script,
-            prob=float(prob),
-            iso639_1=ISO639_3_TO_1.get(lang),
-            is_romanized=label in ROMANIZED_LABELS,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class Detection:
-    """Structured language identification result."""
-
-    label: str
-    language: str
-    script: str
-    prob: float
-    is_reliable: bool
-    iso639_1: str | None
-    is_romanized: bool
-    is_noise: bool
-    used_stage2: bool
-    top_k: tuple[Candidate, ...]
-
-    @classmethod
-    def from_core(cls, raw: tuple[str, float, bool, bool, list[tuple[str, float]]]) -> Detection:
-        label, prob, is_reliable, used_stage2, top_raw = raw
-        lang, script = split_label(label)
-        return cls(
-            label=label,
-            language=lang,
-            script=script,
-            prob=float(prob),
-            is_reliable=bool(is_reliable),
-            iso639_1=ISO639_3_TO_1.get(lang),
-            is_romanized=label in ROMANIZED_LABELS,
-            is_noise=label in SPECIAL_LABELS,
-            used_stage2=bool(used_stage2),
-            top_k=tuple(Candidate.from_raw(lbl, p) for lbl, p in top_raw),
-        )
+__all__ = [
+    "ISO639_3_TO_1",
+    "ROMANIZED_LABELS",
+    "SPECIAL_LABELS",
+    "Candidate",
+    "Detection",
+    "Mode",
+    "split_label",
+]

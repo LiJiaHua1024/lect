@@ -11,6 +11,7 @@ use crate::features::{
     extract_struct_features, extract_var_byte_ids_into, looks_like_clean_prose,
 };
 use crate::normalize::normalize_homoglyphs_into;
+use crate::simd::softmax_f32_into;
 use crate::stage1::{Stage1Spans, Stage1Workspace};
 use crate::stage2::{Stage2Spans, Stage2Workspace};
 
@@ -24,6 +25,7 @@ struct ThreadWorkspace {
     logits1: Vec<f32>,
     logits2: Vec<f32>,
     probs: Vec<f32>,
+    order_scratch: Vec<(usize, f32)>,
 }
 
 thread_local! {
@@ -42,6 +44,7 @@ pub enum InferenceMode {
     Stage2Only,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DetectionResult {
     pub label: String,
@@ -51,25 +54,64 @@ pub struct DetectionResult {
     pub top_k: Vec<(String, f32)>,
 }
 
-fn softmax_into(logits: &[f32], out: &mut Vec<f32>) {
-    out.clear();
-    out.reserve(logits.len());
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in logits {
-        if v > max_v {
-            max_v = v;
+/// Zero-allocation detection result storing label indices (`u16`) inline for `k <= 8`.
+#[derive(Debug, Clone)]
+pub struct IndexedDetection {
+    pub best_idx: u16,
+    pub prob: f32,
+    pub is_reliable: bool,
+    pub used_stage2: bool,
+    pub top_k_len: u8,
+    pub top_k_inline: [(u16, f32); 8],
+    pub top_k_extra: Option<Vec<(u16, f32)>>,
+}
+
+impl IndexedDetection {
+    #[inline]
+    pub fn top_k_slice(&self) -> &[(u16, f32)] {
+        if let Some(ref v) = self.top_k_extra {
+            v.as_slice()
+        } else {
+            &self.top_k_inline[..self.top_k_len as usize]
         }
     }
-    let mut sum = 0.0f32;
-    for &v in logits {
-        let e = (v - max_v).exp();
-        out.push(e);
-        sum += e;
+}
+
+#[inline]
+fn softmax_into(logits: &[f32], out: &mut Vec<f32>) {
+    out.resize(logits.len(), 0.0f32);
+    softmax_f32_into(logits, out);
+}
+
+/// Zero-allocation stack-insertion top-K selector (fast O(N) scan for k <= 8, zero heap allocs).
+#[inline]
+fn select_top_k(probs: &[f32], k: usize, out: &mut Vec<(usize, f32)>) {
+    let n = probs.len();
+    let k = k.max(1).min(n);
+    out.clear();
+    if k <= 8 {
+        let mut buf = [(0usize, f32::NEG_INFINITY); 8];
+        let mut min_v = f32::NEG_INFINITY;
+        for (idx, &p) in probs.iter().enumerate() {
+            if p > min_v {
+                let mut pos = k - 1;
+                while pos > 0 && p > buf[pos - 1].1 {
+                    buf[pos] = buf[pos - 1];
+                    pos -= 1;
+                }
+                buf[pos] = (idx, p);
+                min_v = buf[k - 1].1;
+            }
+        }
+        out.extend_from_slice(&buf[..k]);
+        return;
     }
-    let inv = 1.0f32 / sum;
-    for p in out.iter_mut() {
-        *p *= inv;
+    out.extend(probs.iter().copied().enumerate());
+    if k < n {
+        out.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        out.truncate(k);
     }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
 }
 
 pub struct LectEngine {
@@ -151,13 +193,13 @@ impl LectEngine {
         probs[und_i] = fused_noise * (1.0 - orig_zxx_share);
     }
 
-    /// Core routing returning `(logits, rel_thresh, noise_prob, used_stage2)` inside thread workspace.
+    /// Core routing returning `(rel_thresh, noise_prob, used_stage2, probs_ready)` inside thread workspace.
     fn compute_routed(
         &self,
         text: &str,
         mode: InferenceMode,
         ws: &mut ThreadWorkspace,
-    ) -> (f32, Option<f32>, bool) {
+    ) -> (f32, Option<f32>, bool, bool) {
         self.total_calls.fetch_add(1, Ordering::Relaxed);
         let h = &self.bundle.header;
 
@@ -173,7 +215,7 @@ impl LectEngine {
             extract_var_byte_ids_into(clean_text, s2.max_bytes, &mut ws.feat);
             let np = s2.forward(&self.bundle, &ws.feat.byte_ids, &st_feats, &mut ws.s2, &mut ws.logits1);
             let rel_th = h.stage2.as_ref().map(|m| m.rel_thresh).unwrap_or(h.stage1.rel_thresh);
-            return (rel_th, np, true);
+            return (rel_th, np, true, false);
         }
 
         // Always compute Stage-1 first
@@ -181,7 +223,7 @@ impl LectEngine {
         self.s1.forward(&self.bundle, &ws.feat.hash_ids, &st_feats, &mut ws.s1, &mut ws.logits1);
 
         if mode == InferenceMode::Fast || self.s2.is_none() {
-            return (h.stage1.rel_thresh, None, false);
+            return (h.stage1.rel_thresh, None, false, false);
         }
 
         let s2 = self.s2.as_ref().unwrap();
@@ -205,7 +247,7 @@ impl LectEngine {
                 }
                 let is_special = Some(best_i) == self.zxx_idx || Some(best_i) == self.und_idx;
                 if p1 >= casc.tau && (p1 - p2) >= casc.margin && !is_special {
-                    return (h.stage1.rel_thresh, None, false);
+                    return (h.stage1.rel_thresh, None, false, true);
                 }
             }
         }
@@ -220,21 +262,22 @@ impl LectEngine {
             *l1 = w1 * (*l1) + w2 * l2;
         }
         let rel_th = h.stage2.as_ref().map(|m| m.rel_thresh).unwrap_or(h.stage1.rel_thresh);
-        (rel_th, noise_p, true)
+        (rel_th, noise_p, true, false)
     }
 
-    pub fn detect(
+    /// Zero-allocation indexed detection returning `u16` class indices (zero `String`/`Vec` allocs for `top_k <= 8`).
+    pub fn detect_indexed(
         &self,
         text: &str,
         mode: InferenceMode,
         top_k: usize,
         candidates: Option<&[usize]>,
         priors: Option<&[(usize, f32)]>,
-    ) -> DetectionResult {
+    ) -> IndexedDetection {
         TLS_WS.with(|cell| {
-            let mut ws = cell.borrow_mut();
-            let (rel_th, noise_p, used_s2) = self.compute_routed(text, mode, &mut ws);
-            let labels = &self.bundle.header.labels;
+            let mut guard = cell.borrow_mut();
+            let ws = &mut *guard;
+            let (rel_th, noise_p, used_s2, mut probs_ready) = self.compute_routed(text, mode, ws);
 
             // Optional log-prior shift (Bayes caller prior)
             if let Some(pr_list) = priors {
@@ -243,6 +286,7 @@ impl LectEngine {
                         ws.logits1[idx] += log_p;
                     }
                 }
+                probs_ready = false;
             }
 
             // Optional candidate subset filtering
@@ -255,62 +299,119 @@ impl LectEngine {
                 }
                 let mut sub_probs = Vec::with_capacity(cands.len());
                 softmax_into(&sub_logits, &mut sub_probs);
-                let mut pairs: Vec<(usize, f32)> = cands
-                    .iter()
-                    .copied()
-                    .zip(sub_probs)
-                    .collect();
-                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                let k = top_k.max(1).min(pairs.len());
-                let top: Vec<(String, f32)> = pairs[..k]
-                    .iter()
-                    .map(|&(idx, p)| (labels[idx].clone(), p))
-                    .collect();
-                let (best_lbl, best_p) = top[0].clone();
-                return DetectionResult {
-                    label: best_lbl,
+                ws.order_scratch.clear();
+                ws.order_scratch
+                    .extend(cands.iter().copied().zip(sub_probs));
+                ws.order_scratch
+                    .sort_by(|a, b| b.1.total_cmp(&a.1));
+                let k = top_k.max(1).min(ws.order_scratch.len());
+                let (best_idx, best_p) = ws.order_scratch[0];
+                let mut inline = [(0u16, 0.0f32); 8];
+                let extra = if k <= 8 {
+                    for (slot, &(idx, p)) in inline.iter_mut().zip(ws.order_scratch[..k].iter()) {
+                        *slot = (idx as u16, p);
+                    }
+                    None
+                } else {
+                    Some(
+                        ws.order_scratch[..k]
+                            .iter()
+                            .map(|&(idx, p)| (idx as u16, p))
+                            .collect(),
+                    )
+                };
+                return IndexedDetection {
+                    best_idx: best_idx as u16,
                     prob: best_p,
                     is_reliable: best_p >= rel_th,
                     used_stage2: used_s2,
-                    top_k: top,
+                    top_k_len: k.min(8) as u8,
+                    top_k_inline: inline,
+                    top_k_extra: extra,
                 };
             }
 
-            // Full 122-class softmax + optional Stage-2 binary noise head fusion
-            let n_cls = ws.logits1.len();
-            let mut probs = Vec::with_capacity(n_cls);
-            softmax_into(&ws.logits1, &mut probs);
+            // Full 122-class softmax (reuses ws.probs when Auto early-exit already computed it!)
+            if !probs_ready {
+                softmax_into(&ws.logits1, &mut ws.probs);
+            }
             if let Some(np) = noise_p {
                 let na = if mode == InferenceMode::Stage2Only {
                     0.50
                 } else {
                     self.bundle.header.cascade.noise_alpha
                 };
-                self.fuse_noise_inplace(&mut probs, np, na);
+                self.fuse_noise_inplace(&mut ws.probs, np, na);
             }
 
-            let mut order: Vec<(usize, f32)> = probs.into_iter().enumerate().collect();
-            let k = top_k.max(1).min(order.len());
-            if k < order.len() {
-                order.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-                order.truncate(k);
-            }
-            order.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let n = ws.probs.len();
+            let k = top_k.max(1).min(n);
+            let mut inline = [(0u16, 0.0f32); 8];
+            let (best_idx, best_p, extra) = if k <= 8 {
+                let mut buf = [(0usize, f32::NEG_INFINITY); 8];
+                let mut min_v = f32::NEG_INFINITY;
+                for (idx, &p) in ws.probs.iter().enumerate() {
+                    if p > min_v {
+                        let mut pos = k - 1;
+                        while pos > 0 && p > buf[pos - 1].1 {
+                            buf[pos] = buf[pos - 1];
+                            pos -= 1;
+                        }
+                        buf[pos] = (idx, p);
+                        min_v = buf[k - 1].1;
+                    }
+                }
+                for i in 0..k {
+                    inline[i] = (buf[i].0 as u16, buf[i].1);
+                }
+                (buf[0].0, buf[0].1, None)
+            } else {
+                select_top_k(&ws.probs, k, &mut ws.order_scratch);
+                let (bi, bp) = ws.order_scratch[0];
+                let v: Vec<(u16, f32)> = ws
+                    .order_scratch
+                    .iter()
+                    .map(|&(idx, p)| (idx as u16, p))
+                    .collect();
+                (bi, bp, Some(v))
+            };
 
-            let top: Vec<(String, f32)> = order
-                .into_iter()
-                .map(|(idx, p)| (labels[idx].clone(), p))
-                .collect();
-            let (best_lbl, best_p) = top[0].clone();
-            let is_special = best_lbl == "zxx_Zxxx" || best_lbl == "und_Zyyy";
-            DetectionResult {
-                label: best_lbl,
+            let is_special = Some(best_idx) == self.zxx_idx || Some(best_idx) == self.und_idx;
+            IndexedDetection {
+                best_idx: best_idx as u16,
                 prob: best_p,
                 is_reliable: !is_special && best_p >= rel_th,
                 used_stage2: used_s2,
-                top_k: top,
+                top_k_len: k.min(8) as u8,
+                top_k_inline: inline,
+                top_k_extra: extra,
             }
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn detect(
+        &self,
+        text: &str,
+        mode: InferenceMode,
+        top_k: usize,
+        candidates: Option<&[usize]>,
+        priors: Option<&[(usize, f32)]>,
+    ) -> DetectionResult {
+        let idx_res = self.detect_indexed(text, mode, top_k, candidates, priors);
+        let labels = &self.bundle.header.labels;
+        let top = idx_res
+            .top_k_slice()
+            .iter()
+            .map(|&(idx, p)| (labels[idx as usize].clone(), p))
+            .collect();
+        DetectionResult {
+            label: labels[idx_res.best_idx as usize].clone(),
+            prob: idx_res.prob,
+            is_reliable: idx_res.is_reliable,
+            used_stage2: idx_res.used_stage2,
+            top_k: top,
+        }
     }
 
     pub fn label_index(&self, label: &str) -> Option<usize> {

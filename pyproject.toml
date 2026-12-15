@@ -1,6 +1,6 @@
 [project]
 name = "lect"
-version = "0.4.0"
+version = "0.4.1"
 description = "Fast, accurate, lightweight language identification across every dialect, sociolect, and idiolect."
 readme = "README.md"
 license = "MIT OR Apache-2.0"

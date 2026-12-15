@@ -247,3 +247,54 @@ def test_cli_detect_json_info_and_subcommand_disambiguation(capsys: pytest.Captu
     assert rc3 == 0
     out3 = capsys.readouterr().out
     assert "lect-v04" in out3 and "122 classes" in out3
+
+
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
+def test_native_detection_metadata_parity_and_parallel_batch() -> None:
+    from lect._core import NativeEngine
+    from lect.types import ISO639_3_TO_1, ROMANIZED_LABELS, SPECIAL_LABELS, split_label
+
+    det = lect.Detector(BUNDLE_PATH)
+    eng = NativeEngine(BUNDLE_PATH)
+
+    # Exhaustive 122-label metadata parity between Rust PyLabelMeta and Python types.py tables
+    for lbl in det.labels:
+        lang, script = split_label(lbl)
+        cand = lect.Candidate.from_raw(lbl, 0.75)
+        assert cand.label == lbl
+        assert cand.language == lang
+        assert cand.script == script
+        assert cand.iso639_1 == ISO639_3_TO_1.get(lang)
+        assert cand.is_romanized == (lbl in ROMANIZED_LABELS)
+        d_raw = lect.Detection.from_core((lbl, 0.75, True, False, [(lbl, 0.75)]))
+        assert d_raw.label == lbl
+        assert d_raw.iso639_1 == ISO639_3_TO_1.get(lang)
+        assert d_raw.is_romanized == (lbl in ROMANIZED_LABELS)
+        assert d_raw.is_noise == (lbl in SPECIAL_LABELS)
+
+    # Native frozen Detection == Detection.from_core, repr parity, and immutability
+    sample = "Hold on, I will be right back in five minutes."
+    r_obj = det.detect(sample)
+    r_core = lect.Detection.from_core(eng.detect(sample))
+    assert r_obj == r_core
+    assert r_obj.top_k == r_core.top_k
+    assert repr(r_obj) == repr(r_core)
+    with pytest.raises(AttributeError):
+        r_obj.label = "fra_Latn"  # type: ignore[misc]
+
+    # Parallel Rayon batch path (>= 64 items) matches single detect() bit-for-bit, including generator input
+    batch_texts = [
+        "Hold on, I will be right back in five minutes.",
+        "今天天气不错，晚上一起去吃火锅吗？",
+        "ni zai gan ma ne, deng wo yi xia",
+        "chotto matte kudasai, ima ikimasu",
+        "SELECT user_id, COUNT(*) FROM events WHERE status = 200;",
+        "th\u0456s \u0456s \u0430 t\u0435st of mixed homoglyphs",
+        "Bonjour tout le monde, comment allez-vous aujourd'hui ?",
+        "Привет, как дела? Что делаешь сегодня?",
+    ] * 16  # 128 items -> triggers Rayon parallel execution in both fast and auto modes
+    for mode in ("fast", "auto"):
+        single = [det.detect(t, mode=mode) for t in batch_texts]
+        batched = det.detect_batch((t for t in batch_texts), mode=mode)
+        assert batched == single
+
