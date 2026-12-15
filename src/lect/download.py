@@ -15,7 +15,7 @@ ModelVariant = Literal["default", "fast"]
 
 HF_REPO_ID = "LiJiaHua1024/lect"
 GITHUB_REPO = "LiJiaHua1024/lect"
-RELEASE_TAG = "v0.3.0"
+RELEASE_TAG = "v0.4.0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,15 +29,15 @@ class ModelSpec:
 MODEL_SPECS: dict[str, ModelSpec] = {
     "default": ModelSpec(
         variant="default",
-        filename="lect_v03.lect",
-        sha256="a8e5f07418fc3cd5b106580d127e50ea4bf1e70fc31d9e3592dbfc6c3b12cfb1",
-        size_bytes=41_478_212,
+        filename="lect_v04.lect",
+        sha256="f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966",
+        size_bytes=32_931_908,
     ),
     "fast": ModelSpec(
         variant="fast",
-        filename="lect_v03_fast.lect",
-        sha256="0c84631a11e7006964a9a46b33b5836577c79362d773b1bed4b0959bb7cd82fa",
-        size_bytes=34_849_576,
+        filename="lect_v04_fast.lect",
+        sha256="1379b74ad517df6504946655b47bd6485c9cbca2d827e3e42ed0d9150712c621",
+        size_bytes=29_590_248,
     ),
 }
 
@@ -87,7 +87,7 @@ def _stream_download(
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
-    req = urllib.request.Request(url, headers={"User-Agent": "lect/0.3.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "lect/0.4.0"})
     h = hashlib.sha256()
     downloaded = 0
     try:

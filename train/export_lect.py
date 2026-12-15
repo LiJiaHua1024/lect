@@ -47,41 +47,101 @@ def _as_le_bytes(arr: np.ndarray) -> tuple[bytes, str, list[int]]:
     return a.tobytes(), dt, [int(x) for x in a.shape]
 
 
+def _pack_u4_asym(emb_fp32: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Quantize [N, D] FP32 embeddings to block-16 packed UINT4 asymmetric [0..15] + fp16 scale/min."""
+    n, d = emb_fp32.shape
+    if d % 16 != 0:
+        raise ValueError(f"u4 quantization requires embed_dim divisible by 16, got {d}")
+    mn_f16 = emb_fp32.min(axis=1).astype(np.float16)
+    mx_f16 = emb_fp32.max(axis=1).astype(np.float16)
+    mn_f32 = mn_f16.astype(np.float32)[:, None]
+    rng = np.maximum(mx_f16.astype(np.float32)[:, None] - mn_f32, 1e-8)
+    sc_f16 = np.maximum(rng / 15.0, 1e-8).astype(np.float16)
+    sc_f32 = sc_f16.astype(np.float32)
+    q = np.clip(np.round((emb_fp32 - mn_f32) / sc_f32), 0, 15).astype(np.uint8)
+    # Block-16 split nibble layout: byte k holds dim k in low nibble and dim k+8 in high nibble
+    q_blk = q.reshape(n, d // 16, 2, 8)
+    packed = (q_blk[:, :, 0, :] | (q_blk[:, :, 1, :] << 4)).reshape(n, d // 2).astype(np.uint8)
+    return np.ascontiguousarray(packed), np.ascontiguousarray(sc_f16.squeeze(1)), np.ascontiguousarray(mn_f16)
+
+
 def export_lect_bundle(
-    stage1_npz: Path,
+    stage1_path: Path,
     out_path: Path,
     *,
+    stage1_quant: str = "i8",
+    stage2_quant: str = "f32",
     stage2_pt: Path | None = None,
     cascade_cfg_json: Path | None = None,
     model_name: str = "lect-v2b",
     max_bytes: int = 192,
 ) -> dict[str, Any]:
-    s1 = np.load(stage1_npz, allow_pickle=False)
-    labels = [str(x) for x in s1["labels"].tolist()]
-    num_classes = len(labels)
-    emb_q = np.ascontiguousarray(s1["emb_q"], dtype=np.int8)
-    emb_scale = np.ascontiguousarray(s1["emb_scale"], dtype=np.float16)
-    num_buckets, embed_dim = int(emb_q.shape[0]), int(emb_q.shape[1])
-    in_norm_w = np.ascontiguousarray(s1["in_norm_w"], dtype=np.float32)
-    in_norm_b = np.ascontiguousarray(s1["in_norm_b"], dtype=np.float32)
-    fc1_w = np.ascontiguousarray(s1["fc1_w"], dtype=np.float32)  # [hidden_dim, embed_dim + struct_dim]
-    fc1_b = np.ascontiguousarray(s1["fc1_b"], dtype=np.float32)
-    fc2_w = np.ascontiguousarray(s1["fc2_w"], dtype=np.float32)  # [num_classes, hidden_dim]
-    fc2_b = np.ascontiguousarray(s1["fc2_b"], dtype=np.float32)
-    s1_temp = float(s1["temperature"][0])
-    s1_rel_thresh = float(s1["rel_thresh"][0])
-    struct_dim = int(s1["struct_dim"][0]) if "struct_dim" in s1 else int(in_norm_w.shape[0] - embed_dim)
-    s1_hidden_dim = int(fc1_w.shape[0])
+    emb_min: np.ndarray | None = None
+    if stage1_path.suffix == ".pt":
+        s1_payload = torch.load(stage1_path, map_location="cpu", weights_only=False)
+        s1_cfg = s1_payload["config"]
+        s1_sd = s1_payload["state_dict"]
+        labels = [str(x) for x in s1_payload["labels"]]
+        num_classes = len(labels)
+        num_buckets = int(s1_cfg["num_buckets"])
+        embed_dim = int(s1_cfg["embed_dim"])
+        emb_fp32 = s1_sd["emb.weight"][:num_buckets].detach().cpu().float().numpy()
+        if stage1_quant == "u4":
+            emb_q, emb_scale, emb_min = _pack_u4_asym(emb_fp32)
+            emb_dt = "u4"
+        elif stage1_quant == "i8":
+            sc = np.maximum(np.max(np.abs(emb_fp32), axis=1, keepdims=True) / 127.0, 1e-8).astype(np.float16)
+            emb_q = np.ascontiguousarray(np.clip(np.round(emb_fp32 / sc.astype(np.float32)), -127, 127), dtype=np.int8)
+            emb_scale = np.ascontiguousarray(sc.squeeze(1), dtype=np.float16)
+            emb_dt = "i8"
+        else:
+            raise ValueError(f"Unsupported stage1_quant: {stage1_quant}")
+        in_norm_w = np.ascontiguousarray(s1_sd["in_norm.weight"].detach().cpu().float().numpy(), dtype=np.float32)
+        in_norm_b = np.ascontiguousarray(s1_sd["in_norm.bias"].detach().cpu().float().numpy(), dtype=np.float32)
+        fc1_w = np.ascontiguousarray(s1_sd["fc1.weight"].detach().cpu().float().numpy(), dtype=np.float32)
+        fc1_b = np.ascontiguousarray(s1_sd["fc1.bias"].detach().cpu().float().numpy(), dtype=np.float32)
+        fc2_w = np.ascontiguousarray(s1_sd["fc2.weight"].detach().cpu().float().numpy(), dtype=np.float32)
+        fc2_b = np.ascontiguousarray(s1_sd["fc2.bias"].detach().cpu().float().numpy(), dtype=np.float32)
+        s1_temp = float(s1_payload["temperature"])
+        s1_rel_thresh = float(s1_payload["rel_thresh"])
+        struct_dim = int(s1_cfg.get("struct_dim", in_norm_w.shape[0] - embed_dim))
+        s1_hidden_dim = int(fc1_w.shape[0])
+    else:
+        if stage1_quant != "i8":
+            raise ValueError("u4 export requires FP32 Stage-1 .pt checkpoint (not pre-quantized .npz)")
+        s1 = np.load(stage1_path, allow_pickle=False)
+        labels = [str(x) for x in s1["labels"].tolist()]
+        num_classes = len(labels)
+        emb_q = np.ascontiguousarray(s1["emb_q"], dtype=np.int8)
+        emb_scale = np.ascontiguousarray(s1["emb_scale"], dtype=np.float16)
+        emb_dt = "i8"
+        num_buckets, embed_dim = int(emb_q.shape[0]), int(emb_q.shape[1])
+        in_norm_w = np.ascontiguousarray(s1["in_norm_w"], dtype=np.float32)
+        in_norm_b = np.ascontiguousarray(s1["in_norm_b"], dtype=np.float32)
+        fc1_w = np.ascontiguousarray(s1["fc1_w"], dtype=np.float32)  # [hidden_dim, embed_dim + struct_dim]
+        fc1_b = np.ascontiguousarray(s1["fc1_b"], dtype=np.float32)
+        fc2_w = np.ascontiguousarray(s1["fc2_w"], dtype=np.float32)  # [num_classes, hidden_dim]
+        fc2_b = np.ascontiguousarray(s1["fc2_b"], dtype=np.float32)
+        s1_temp = float(s1["temperature"][0])
+        s1_rel_thresh = float(s1["rel_thresh"][0])
+        struct_dim = int(s1["struct_dim"][0]) if "struct_dim" in s1 else int(in_norm_w.shape[0] - embed_dim)
+        s1_hidden_dim = int(fc1_w.shape[0])
 
     blobs: list[tuple[str, bytes, str, list[int]]] = []
 
-    def _add(name: str, arr: np.ndarray) -> None:
+    def _add(name: str, arr: np.ndarray, *, force_dt: str | None = None) -> None:
+        if force_dt == "u4":
+            a = np.ascontiguousarray(arr, dtype=np.uint8)
+            blobs.append((name, a.tobytes(), "u4", [int(x) for x in a.shape]))
+            return
         raw, dt, shape = _as_le_bytes(arr)
         blobs.append((name, raw, dt, shape))
 
     # Stage-1 tensors (row-major inference-ready layouts)
-    _add("s1.emb_q", emb_q)
+    _add("s1.emb_q", emb_q, force_dt=emb_dt if emb_dt == "u4" else None)
     _add("s1.emb_scale", emb_scale)
+    if emb_min is not None:
+        _add("s1.emb_min", emb_min)
     _add("s1.in_norm_w", in_norm_w)
     _add("s1.in_norm_b", in_norm_b)
     _add("s1.fc1_w", fc1_w)
@@ -122,6 +182,9 @@ def export_lect_bundle(
         def _t(key: str) -> np.ndarray:
             return sd[key].detach().cpu().float().numpy()
 
+        def _tw(arr: np.ndarray) -> np.ndarray:
+            return arr.astype(np.float16) if stage2_quant == "f16" else arr
+
         # Pre-transpose conv weights into SGEMM / SIMD-optimal layouts for [L, C] time-major buffers:
         # PyTorch Conv1d weight is [out_c, in_c, k].
         # For X_col[L, k * in_c] @ W[k * in_c, out_c] -> Out[L, out_c], we transpose to [k, in_c, out_c] -> [k * in_c, out_c].
@@ -133,10 +196,10 @@ def export_lect_bundle(
             [_t("encoder.conv3.bias"), _t("encoder.conv5.bias"), _t("encoder.conv7.bias")], axis=0
         )  # [384]
 
-        _add("s2.embed_w", embed_w)
-        _add("s2.conv3_w", conv3_w)
-        _add("s2.conv5_w", conv5_w)
-        _add("s2.conv7_w", conv7_w)
+        _add("s2.embed_w", _tw(embed_w))
+        _add("s2.conv3_w", _tw(conv3_w))
+        _add("s2.conv5_w", _tw(conv5_w))
+        _add("s2.conv7_w", _tw(conv7_w))
         _add("s2.conv_b", conv_b)
         _add("s2.norm1_w", _t("encoder.norm1.ln.weight"))
         _add("s2.norm1_b", _t("encoder.norm1.ln.bias"))
@@ -149,9 +212,9 @@ def export_lect_bundle(
             # pw_conv: PyTorch [out_c, in_c, 1] -> [in_c, out_c] for H[L, C] @ pw_w[C, C] via sgemm!
             pw_w = np.ascontiguousarray(np.transpose(_t(f"encoder.blocks.{i}.pw_conv.weight")[:, :, 0], (1, 0)))
             pw_b = _t(f"encoder.blocks.{i}.pw_conv.bias")
-            _add(f"s2.blk{i}.dw_w", dw_w)
+            _add(f"s2.blk{i}.dw_w", _tw(dw_w))
             _add(f"s2.blk{i}.dw_b", dw_b)
-            _add(f"s2.blk{i}.pw_w", pw_w)
+            _add(f"s2.blk{i}.pw_w", _tw(pw_w))
             _add(f"s2.blk{i}.pw_b", pw_b)
             _add(f"s2.blk{i}.norm_w", _t(f"encoder.blocks.{i}.norm.ln.weight"))
             _add(f"s2.blk{i}.norm_b", _t(f"encoder.blocks.{i}.norm.ln.bias"))
@@ -160,15 +223,15 @@ def export_lect_bundle(
         _add("s2.attn_b", _t("encoder.attn_score.bias").reshape(-1))
         _add("s2.proj_ln_w", _t("encoder.proj.0.weight"))
         _add("s2.proj_ln_b", _t("encoder.proj.0.bias"))
-        _add("s2.proj_w", _t("encoder.proj.1.weight"))  # [320, 1152]
+        _add("s2.proj_w", _tw(_t("encoder.proj.1.weight")))  # [320, 1152]
         _add("s2.proj_b", _t("encoder.proj.1.bias"))
-        _add("s2.struct_w", _t("struct_proj.0.weight"))  # [64, 50]
+        _add("s2.struct_w", _tw(_t("struct_proj.0.weight")))  # [64, 50]
         _add("s2.struct_b", _t("struct_proj.0.bias"))
         _add("s2.trunk_ln_w", _t("trunk.0.weight"))
         _add("s2.trunk_ln_b", _t("trunk.0.bias"))
-        _add("s2.trunk_w", _t("trunk.1.weight"))  # [320, 384]
+        _add("s2.trunk_w", _tw(_t("trunk.1.weight")))  # [320, 384]
         _add("s2.trunk_b", _t("trunk.1.bias"))
-        _add("s2.cls_w", _t("classifier.weight"))  # [122, 320]
+        _add("s2.cls_w", _tw(_t("classifier.weight")))  # [122, 320]
         _add("s2.cls_b", _t("classifier.bias"))
         if has_noise_head:
             _add("s2.noise_w", _t("noise_head.weight").reshape(-1))
@@ -265,6 +328,8 @@ def export_lect_bundle(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export unified .lect zero-copy binary bundle.")
     parser.add_argument("--stage1", type=Path, default=Path("train/checkpoints/scale_v2b/v2b_stage1_hash_int8.npz"))
+    parser.add_argument("--stage1-quant", choices=["i8", "u4"], default="i8")
+    parser.add_argument("--stage2-quant", choices=["f32", "f16"], default="f32")
     parser.add_argument("--stage2", type=Path, default=Path("train/checkpoints/scale_v2b/v2b_stage2_cnn.pt"))
     parser.add_argument("--stage1-only", action="store_true")
     parser.add_argument("--cascade-cfg", type=Path, default=Path("train/checkpoints/scale_v2b/cascade_v2b_config.json"))
@@ -274,6 +339,8 @@ def main() -> None:
     export_lect_bundle(
         args.stage1,
         args.out,
+        stage1_quant=args.stage1_quant,
+        stage2_quant=args.stage2_quant,
         stage2_pt=None if args.stage1_only else args.stage2,
         cascade_cfg_json=None if args.stage1_only else args.cascade_cfg,
         model_name=args.model_name,

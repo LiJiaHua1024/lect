@@ -12,18 +12,30 @@ from pathlib import Path
 import pytest
 
 import lect
-from lect._core import casefold_py
+from lect._core import casefold_py, normalize_homoglyphs_py
 from lect.aliases import LabelResolver
 from lect.cli import main as cli_main
 from lect.download import MODEL_SPECS, ModelSpec, build_mirror_urls, download_model
 
-BUNDLE_PATH = Path(__file__).resolve().parents[1] / "models" / "lect_v03.lect"
+BUNDLE_PATH = Path(__file__).resolve().parents[1] / "models" / "lect_v04.lect"
 HAS_BUNDLE = BUNDLE_PATH.exists()
 
 
 def test_casefold_unicode_spot_checks() -> None:
     for sample in ("Straße", "İstanbul", "ΟΔΟΣ ς", "Привет МИР", "Hello\u00a0World\u2003Test", "µſ"):
         assert casefold_py(sample) == sample.casefold()
+
+
+def test_homoglyph_restoration_and_safety() -> None:
+    # Mixed-script Cyrillic/Greek/Fullwidth/Math spoofing restores cleanly
+    assert normalize_homoglyphs_py("th\u0456s \u0456s \u0430 t\u0435st") == "this is a test"
+    assert normalize_homoglyphs_py("\u041fp\u0438\u0432e\u0442 \u043a\u0430\u043a \u0434e\u043ba?") == "Привет как дела?"
+    assert normalize_homoglyphs_py("\uff28\uff45\uff4c\uff4c\uff4f \uff11\uff12\uff13") == "Hello 123"
+    assert normalize_homoglyphs_py("\U0001d407\U0001d41e\U0001d425\U0001d425\U0001d428") == "Hello"
+    assert normalize_homoglyphs_py("h\u200be\u200bl\u00adl\ufeffo") == "hello"
+    # Legitimate code-switching and Persian ZWNJ stay untouched
+    assert normalize_homoglyphs_py("Я работаю в Google и с Python3") == "Я работаю в Google и с Python3"
+    assert normalize_homoglyphs_py("می\u200cخواهم به خانه بروم") == "می\u200cخواهم به خانه بروم"
 
 
 def test_alias_resolver() -> None:
@@ -50,7 +62,7 @@ def test_alias_resolver() -> None:
     assert pytest.approx(priors["zho_Hant"]) == 0.2
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v03.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
 def test_public_api_all_domains() -> None:
     det = lect.Detector(BUNDLE_PATH)
     assert det.has_stage2 is True
@@ -82,17 +94,19 @@ def test_public_api_all_domains() -> None:
     r_ru = det.detect("privet kak dela chto delaesh segodnya")
     assert r_ru.label == "rus_Latn" and r_ru.is_romanized
 
-    # v0.2/v0.3 short mixed-script dev/chat, Arabizi, & antspeak regression guards
+    # v0.2/v0.3/v0.4 short mixed-script dev/chat, Arabizi, homoglyph, & antspeak regression guards
     assert det.detect("看下 log 里的错误").label == "zho_Hans"
     assert det.detect("git pushできないんだけど").label == "jpn_Jpan"
     assert det.detect("3amel eh ya sa7bi").label == "ara_Latn"
+    assert det.detect("th\u0456s \u0456s \u0430 t\u0435st of mixed homoglyphs").label == "eng_Latn"
     assert det.detect("H e l l o  w o r l d  h o w  a r e  y o u").label == "eng_Latn"
-    assert det.detect("T h i s i s a s h o r t e n g l i s h s e n t e n c e").label == "eng_Latn"
+    assert det.detect("W e a r e g o i n g t o t h e p a r k t o d a y w i t h o u r f r i e n d s").label == "eng_Latn"
 
-    # Noise abstention (bare domain, bare email, license plate, code / SQL)
+    # Noise abstention (bare domain, bare email, numeric date, license plate, code / SQL)
     for noise_txt in (
         "suministros.finanzas.es",
         "kevin71@hotmail.com",
+        "31.05",
         "4YR 531",
         "def parse_cfg(x: list[int]) -> float: return sum(x) / max(len(x), 1)",
         "SELECT user_id, COUNT(*) FROM events WHERE status = 200 GROUP BY 1;",
@@ -120,7 +134,7 @@ def test_public_api_all_domains() -> None:
     assert len(lect.supported_labels()) == 122
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v03.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
 def test_multithreaded_concurrent_detection() -> None:
     det = lect.Detector(BUNDLE_PATH)
     inputs = [
@@ -141,16 +155,16 @@ def test_multithreaded_concurrent_detection() -> None:
 def test_mirror_url_building(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LECT_MIRROR_URLS", raising=False)
     monkeypatch.delenv("HF_ENDPOINT", raising=False)
-    urls = build_mirror_urls("lect_v03.lect")
+    urls = build_mirror_urls("lect_v04.lect")
     assert urls[0].startswith("https://huggingface.co/LiJiaHua1024/lect/resolve/main/")
     assert urls[1].startswith("https://github.com/LiJiaHua1024/lect/releases/download/")
 
     monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com/")
-    urls_cn = build_mirror_urls("lect_v03.lect")
-    assert urls_cn[0] == "https://hf-mirror.com/LiJiaHua1024/lect/resolve/main/lect_v03.lect"
+    urls_cn = build_mirror_urls("lect_v04.lect")
+    assert urls_cn[0] == "https://hf-mirror.com/LiJiaHua1024/lect/resolve/main/lect_v04.lect"
 
     monkeypatch.setenv("LECT_MIRROR_URLS", "https://intranet.corp/models")
-    assert build_mirror_urls("lect_v03.lect") == ["https://intranet.corp/models/lect_v03.lect"]
+    assert build_mirror_urls("lect_v04.lect") == ["https://intranet.corp/models/lect_v04.lect"]
 
 
 def test_downloader_mirror_fallback_and_sha256_verification(
@@ -215,7 +229,7 @@ def test_downloader_mirror_fallback_and_sha256_verification(
         srv.server_close()
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v03.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
 def test_cli_detect_json_info_and_subcommand_disambiguation(capsys: pytest.CaptureFixture[str]) -> None:
     rc = cli_main(["--json", "--model", str(BUNDLE_PATH), "ni zai gan ma ne"])
     assert rc == 0
@@ -232,4 +246,4 @@ def test_cli_detect_json_info_and_subcommand_disambiguation(capsys: pytest.Captu
     rc3 = cli_main(["info", "--model", str(BUNDLE_PATH)])
     assert rc3 == 0
     out3 = capsys.readouterr().out
-    assert "lect-v03" in out3 and "122 classes" in out3
+    assert "lect-v04" in out3 and "122 classes" in out3

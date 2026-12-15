@@ -1,7 +1,7 @@
 //! Stage-1 native inference: Pre-resolved INT8 EmbeddingBag + LayerNorm + SiLU 2-layer MLP with AVX2+FMA.
 
 use crate::bundle::{LectBundle, TensorSpan};
-use crate::simd::{acc_i8_scaled, dot_f32, silu_inplace};
+use crate::simd::{acc_i8_scaled, acc_u4_scaled, dot_f32, silu_inplace};
 
 /// Branchless IEEE-754 binary16 (f16) -> f32 conversion.
 #[inline]
@@ -45,10 +45,17 @@ impl Default for Stage1Workspace {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum EmbQuant {
+    Int8,
+    UInt4Asym { emb_min: TensorSpan },
+}
+
 /// Pre-resolved tensor spans cached once at engine load (zero per-call HashMap lookups).
 pub struct Stage1Spans {
     pub emb_q: TensorSpan,
     pub emb_scale: TensorSpan,
+    pub emb_quant: EmbQuant,
     pub in_norm_w: TensorSpan,
     pub in_norm_b: TensorSpan,
     pub fc1_w: TensorSpan,
@@ -66,9 +73,31 @@ pub struct Stage1Spans {
 impl Stage1Spans {
     pub fn resolve(bundle: &LectBundle) -> Result<Self, String> {
         let h = &bundle.header;
+        let emb_dtype = h
+            .tensors
+            .get("s1.emb_q")
+            .ok_or_else(|| "Missing tensor: s1.emb_q".to_string())?
+            .dtype
+            .as_str();
+        let (emb_q, emb_quant) = match emb_dtype {
+            "i8" => (bundle.span("s1.emb_q", "i8")?, EmbQuant::Int8),
+            "u4" => {
+                if !h.stage1.embed_dim.is_multiple_of(16) {
+                    return Err(format!(
+                        "u4 stage1 embedding requires embed_dim divisible by 16, got {}",
+                        h.stage1.embed_dim
+                    ));
+                }
+                let q = bundle.span("s1.emb_q", "u4")?;
+                let emb_min = bundle.span("s1.emb_min", "f16")?;
+                (q, EmbQuant::UInt4Asym { emb_min })
+            }
+            other => return Err(format!("Unsupported s1.emb_q dtype: {other}")),
+        };
         Ok(Self {
-            emb_q: bundle.span("s1.emb_q", "i8")?,
+            emb_q,
             emb_scale: bundle.span("s1.emb_scale", "f16")?,
+            emb_quant,
             in_norm_w: bundle.span("s1.in_norm_w", "f32")?,
             in_norm_b: bundle.span("s1.in_norm_b", "f32")?,
             fc1_w: bundle.span("s1.fc1_w", "f32")?,
@@ -93,7 +122,6 @@ impl Stage1Spans {
         ws: &mut Stage1Workspace,
         out_logits: &mut Vec<f32>,
     ) {
-        let emb_q = bundle.slice_i8(self.emb_q);
         let emb_scale = bundle.slice_f16(self.emb_scale);
         let in_norm_w = bundle.slice_f32(self.in_norm_w);
         let in_norm_b = bundle.slice_f32(self.in_norm_b);
@@ -107,18 +135,39 @@ impl Stage1Spans {
         ws.x.clear();
         ws.x.resize(d_in, 0.0f32);
 
-        // 1. Mean-pooled INT8 EmbeddingBag (AVX2 i8->f32 FMA)
+        // 1. Mean-pooled INT8 or packed UINT4-asymmetric EmbeddingBag (AVX2 FMA)
         if !hash_ids.is_empty() {
             let acc = &mut ws.x[..d_emb];
-            for &hid in hash_ids {
-                let idx = hid as usize;
-                let sc = f16_to_f32(emb_scale[idx]);
-                let base = idx * d_emb;
-                acc_i8_scaled(acc, &emb_q[base..base + d_emb], sc);
-            }
             let inv_n = 1.0f32 / (hash_ids.len() as f32);
-            for a in acc.iter_mut() {
-                *a *= inv_n;
+            match self.emb_quant {
+                EmbQuant::Int8 => {
+                    let emb_q = bundle.slice_i8(self.emb_q);
+                    for &hid in hash_ids {
+                        let idx = hid as usize;
+                        let sc = f16_to_f32(emb_scale[idx]);
+                        let base = idx * d_emb;
+                        acc_i8_scaled(acc, &emb_q[base..base + d_emb], sc);
+                    }
+                    for a in acc.iter_mut() {
+                        *a *= inv_n;
+                    }
+                }
+                EmbQuant::UInt4Asym { emb_min } => {
+                    let emb_q = bundle.slice_u8(self.emb_q);
+                    let emb_min = bundle.slice_f16(emb_min);
+                    let row_bytes = d_emb / 2;
+                    let mut sum_min = 0.0f32;
+                    for &hid in hash_ids {
+                        let idx = hid as usize;
+                        let sc = f16_to_f32(emb_scale[idx]);
+                        sum_min += f16_to_f32(emb_min[idx]);
+                        let base = idx * row_bytes;
+                        acc_u4_scaled(acc, &emb_q[base..base + row_bytes], sc);
+                    }
+                    for a in acc.iter_mut() {
+                        *a = (*a + sum_min) * inv_n;
+                    }
+                }
             }
         }
 

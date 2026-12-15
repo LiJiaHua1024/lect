@@ -4,6 +4,7 @@ mod bundle;
 mod casefold;
 mod engine;
 mod features;
+mod normalize;
 mod simd;
 mod stage1;
 mod stage2;
@@ -174,9 +175,36 @@ fn casefold_py(text: &str) -> String {
     out
 }
 
+#[pyfunction]
+fn normalize_homoglyphs_py(text: &str) -> String {
+    let mut buf = String::new();
+    let mut scratch = Vec::new();
+    normalize::normalize_homoglyphs_into(text, &mut buf, &mut scratch).to_owned()
+}
+
+/// Fast batch 50-dim struct feature extractor for online dynamic cropping during training.
+#[pyfunction]
+fn extract_struct_batch_py(py: Python<'_>, texts: Vec<String>) -> Vec<Vec<f32>> {
+    py.allow_threads(|| {
+        let mut ws = features::FeatureWorkspace::default();
+        let mut hbuf = String::new();
+        let mut hchars = Vec::new();
+        texts
+            .iter()
+            .map(|t| {
+                let clean = normalize::normalize_homoglyphs_into(t, &mut hbuf, &mut hchars);
+                let (st, _) = features::extract_struct_features(clean, &mut ws);
+                st.to_vec()
+            })
+            .collect()
+    })
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeEngine>()?;
     m.add_function(wrap_pyfunction!(casefold_py, m)?)?;
+    m.add_function(wrap_pyfunction!(normalize_homoglyphs_py, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_struct_batch_py, m)?)?;
     Ok(())
 }

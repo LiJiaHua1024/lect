@@ -27,6 +27,7 @@ from train.features import (
     extract_hash_ids,
     extract_struct_features,
     normalize_bytes_text,
+    normalize_homoglyphs,
 )
 from train.script_guard import D_STRUCT
 
@@ -61,11 +62,12 @@ def _featurize_chunk(
     tail_cap = max_bytes - head_cap
 
     for i, (text, y, kind_id) in enumerate(chunk):
-        hids = extract_hash_ids(text, num_buckets=num_buckets, max_features=max_hashes)
+        clean_text = normalize_homoglyphs(text)
+        hids = extract_hash_ids(clean_text, num_buckets=num_buckets, max_features=max_hashes)
         hash_lists.append(hids)
         hash_lens[i] = len(hids)
 
-        raw = normalize_bytes_text(text).encode("utf-8", errors="ignore")
+        raw = normalize_bytes_text(clean_text).encode("utf-8", errors="ignore")
         bl = len(raw)
         if bl == 0:
             byte_lens[i] = 0
@@ -77,7 +79,7 @@ def _featurize_chunk(
             byte_arr[i, head_cap:] = np.frombuffer(raw[-tail_cap:], dtype=np.uint8)
             byte_lens[i] = max_bytes
 
-        struct_arr[i] = extract_struct_features(text).astype(np.float16)
+        struct_arr[i] = extract_struct_features(clean_text).astype(np.float16)
         labels[i] = y
         kinds[i] = kind_id
 

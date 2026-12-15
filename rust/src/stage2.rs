@@ -3,6 +3,44 @@
 use crate::bundle::{LectBundle, TensorSpan};
 use crate::features::BYTE_PAD_ID;
 use crate::simd::{dot_f32, fmadd_slice, layernorm_silu_inplace, silu_inplace};
+use crate::stage1::f16_to_f32;
+
+/// Zero-copy mmap f32 tensor OR one-time open-decoded f16->f32 owned weight buffer.
+pub enum WeightBuf {
+    Mmap(TensorSpan),
+    Owned(Vec<f32>),
+}
+
+impl WeightBuf {
+    fn resolve(bundle: &LectBundle, name: &str) -> Result<Self, String> {
+        let td = bundle
+            .header
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("Missing tensor: {name}"))?;
+        if td.dtype == "f32" {
+            Ok(Self::Mmap(bundle.span(name, "f32")?))
+        } else if td.dtype == "f16" {
+            let sp = bundle.span(name, "f16")?;
+            let raw = bundle.slice_f16(sp);
+            let mut decoded = Vec::with_capacity(raw.len());
+            for &bits in raw {
+                decoded.push(f16_to_f32(bits));
+            }
+            Ok(Self::Owned(decoded))
+        } else {
+            Err(format!("Expected f32 or f16 for {name}, got {}", td.dtype))
+        }
+    }
+
+    #[inline]
+    fn as_slice<'a>(&'a self, bundle: &'a LectBundle) -> &'a [f32] {
+        match self {
+            Self::Mmap(sp) => bundle.slice_f32(*sp),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
 
 #[inline]
 fn layernorm_inplace(x: &mut [f32], w: &[f32], b: &[f32]) {
@@ -25,9 +63,9 @@ fn layernorm_inplace(x: &mut [f32], w: &[f32], b: &[f32]) {
 
 pub struct DilatedBlockSpans {
     pub dilation: usize,
-    pub dw_w: TensorSpan,
+    pub dw_w: WeightBuf,
     pub dw_b: TensorSpan,
-    pub pw_w: TensorSpan,
+    pub pw_w: WeightBuf,
     pub pw_b: TensorSpan,
     pub norm_w: TensorSpan,
     pub norm_b: TensorSpan,
@@ -35,10 +73,10 @@ pub struct DilatedBlockSpans {
 
 /// Pre-resolved Stage-2 spans cached once at engine open (zero per-call HashMap/String work).
 pub struct Stage2Spans {
-    pub embed_w: TensorSpan,
-    pub conv3_w: TensorSpan,
-    pub conv5_w: TensorSpan,
-    pub conv7_w: TensorSpan,
+    pub embed_w: WeightBuf,
+    pub conv3_w: WeightBuf,
+    pub conv5_w: WeightBuf,
+    pub conv7_w: WeightBuf,
     pub conv_b: TensorSpan,
     pub norm1_w: TensorSpan,
     pub norm1_b: TensorSpan,
@@ -47,15 +85,15 @@ pub struct Stage2Spans {
     pub attn_b: f32,
     pub proj_ln_w: TensorSpan,
     pub proj_ln_b: TensorSpan,
-    pub proj_w: TensorSpan,
+    pub proj_w: WeightBuf,
     pub proj_b: TensorSpan,
-    pub struct_w: TensorSpan,
+    pub struct_w: WeightBuf,
     pub struct_b: TensorSpan,
     pub trunk_ln_w: TensorSpan,
     pub trunk_ln_b: TensorSpan,
-    pub trunk_w: TensorSpan,
+    pub trunk_w: WeightBuf,
     pub trunk_b: TensorSpan,
-    pub cls_w: TensorSpan,
+    pub cls_w: WeightBuf,
     pub cls_b: TensorSpan,
     pub noise_w: Option<TensorSpan>,
     pub noise_b: f32,
@@ -106,9 +144,9 @@ impl Stage2Spans {
             let dil = *meta.dilations.get(i).unwrap_or(&(1usize << (i + 1)));
             blocks.push(DilatedBlockSpans {
                 dilation: dil,
-                dw_w: bundle.span(&format!("s2.blk{i}.dw_w"), "f32")?,
+                dw_w: WeightBuf::resolve(bundle, &format!("s2.blk{i}.dw_w"))?,
                 dw_b: bundle.span(&format!("s2.blk{i}.dw_b"), "f32")?,
-                pw_w: bundle.span(&format!("s2.blk{i}.pw_w"), "f32")?,
+                pw_w: WeightBuf::resolve(bundle, &format!("s2.blk{i}.pw_w"))?,
                 pw_b: bundle.span(&format!("s2.blk{i}.pw_b"), "f32")?,
                 norm_w: bundle.span(&format!("s2.blk{i}.norm_w"), "f32")?,
                 norm_b: bundle.span(&format!("s2.blk{i}.norm_b"), "f32")?,
@@ -124,10 +162,10 @@ impl Stage2Spans {
             (None, 0.0)
         };
         Ok(Some(Self {
-            embed_w: bundle.span("s2.embed_w", "f32")?,
-            conv3_w: bundle.span("s2.conv3_w", "f32")?,
-            conv5_w: bundle.span("s2.conv5_w", "f32")?,
-            conv7_w: bundle.span("s2.conv7_w", "f32")?,
+            embed_w: WeightBuf::resolve(bundle, "s2.embed_w")?,
+            conv3_w: WeightBuf::resolve(bundle, "s2.conv3_w")?,
+            conv5_w: WeightBuf::resolve(bundle, "s2.conv5_w")?,
+            conv7_w: WeightBuf::resolve(bundle, "s2.conv7_w")?,
             conv_b: bundle.span("s2.conv_b", "f32")?,
             norm1_w: bundle.span("s2.norm1_w", "f32")?,
             norm1_b: bundle.span("s2.norm1_b", "f32")?,
@@ -136,15 +174,15 @@ impl Stage2Spans {
             attn_b,
             proj_ln_w: bundle.span("s2.proj_ln_w", "f32")?,
             proj_ln_b: bundle.span("s2.proj_ln_b", "f32")?,
-            proj_w: bundle.span("s2.proj_w", "f32")?,
+            proj_w: WeightBuf::resolve(bundle, "s2.proj_w")?,
             proj_b: bundle.span("s2.proj_b", "f32")?,
-            struct_w: bundle.span("s2.struct_w", "f32")?,
+            struct_w: WeightBuf::resolve(bundle, "s2.struct_w")?,
             struct_b: bundle.span("s2.struct_b", "f32")?,
             trunk_ln_w: bundle.span("s2.trunk_ln_w", "f32")?,
             trunk_ln_b: bundle.span("s2.trunk_ln_b", "f32")?,
-            trunk_w: bundle.span("s2.trunk_w", "f32")?,
+            trunk_w: WeightBuf::resolve(bundle, "s2.trunk_w")?,
             trunk_b: bundle.span("s2.trunk_b", "f32")?,
-            cls_w: bundle.span("s2.cls_w", "f32")?,
+            cls_w: WeightBuf::resolve(bundle, "s2.cls_w")?,
             cls_b: bundle.span("s2.cls_b", "f32")?,
             noise_w,
             noise_b,
@@ -176,10 +214,10 @@ impl Stage2Spans {
         ws.pooled.resize(c_tot * 3, 0.0f32);
 
         if valid_len > 0 {
-            let embed_w = bundle.slice_f32(self.embed_w);
-            let conv3_w = bundle.slice_f32(self.conv3_w);
-            let conv5_w = bundle.slice_f32(self.conv5_w);
-            let conv7_w = bundle.slice_f32(self.conv7_w);
+            let embed_w = self.embed_w.as_slice(bundle);
+            let conv3_w = self.conv3_w.as_slice(bundle);
+            let conv5_w = self.conv5_w.as_slice(bundle);
+            let conv7_w = self.conv7_w.as_slice(bundle);
             let conv_b = bundle.slice_f32(self.conv_b);
             let norm1_w = bundle.slice_f32(self.norm1_w);
             let norm1_b = bundle.slice_f32(self.norm1_b);
@@ -261,9 +299,9 @@ impl Stage2Spans {
             ws.dw_buf.resize(valid_len * c_tot, 0.0f32);
             ws.res_buf.resize(valid_len * c_tot, 0.0f32);
             for blk in &self.blocks {
-                let dw_w = bundle.slice_f32(blk.dw_w);
+                let dw_w = blk.dw_w.as_slice(bundle);
                 let dw_b = bundle.slice_f32(blk.dw_b);
-                let pw_w = bundle.slice_f32(blk.pw_w);
+                let pw_w = blk.pw_w.as_slice(bundle);
                 let pw_b = bundle.slice_f32(blk.pw_b);
                 let norm_w = bundle.slice_f32(blk.norm_w);
                 let norm_b = bundle.slice_f32(blk.norm_b);
@@ -357,15 +395,15 @@ impl Stage2Spans {
         // 5. Encoder proj + Struct proj + Trunk + Classifier + Noise Head (AVX2 dot + SiLU)
         let proj_ln_w = bundle.slice_f32(self.proj_ln_w);
         let proj_ln_b = bundle.slice_f32(self.proj_ln_b);
-        let proj_w = bundle.slice_f32(self.proj_w);
+        let proj_w = self.proj_w.as_slice(bundle);
         let proj_b = bundle.slice_f32(self.proj_b);
-        let struct_w = bundle.slice_f32(self.struct_w);
+        let struct_w = self.struct_w.as_slice(bundle);
         let struct_b = bundle.slice_f32(self.struct_b);
         let trunk_ln_w = bundle.slice_f32(self.trunk_ln_w);
         let trunk_ln_b = bundle.slice_f32(self.trunk_ln_b);
-        let trunk_w = bundle.slice_f32(self.trunk_w);
+        let trunk_w = self.trunk_w.as_slice(bundle);
         let trunk_b = bundle.slice_f32(self.trunk_b);
-        let cls_w = bundle.slice_f32(self.cls_w);
+        let cls_w = self.cls_w.as_slice(bundle);
         let cls_b = bundle.slice_f32(self.cls_b);
 
         layernorm_inplace(&mut ws.pooled, proj_ln_w, proj_ln_b);

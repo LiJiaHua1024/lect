@@ -72,6 +72,30 @@ pub fn acc_i8_scaled(acc: &mut [f32], row: &[i8], scale: f32) {
     }
 }
 
+/// Accumulate block-16 packed unsigned 4-bit nibbles `acc[i] += (q_u4[i] as f32) * scale`.
+/// Layout per 16 dims (8 packed bytes): byte `k` (0..8) stores dim `k` in low nibble and dim `k+8` in high nibble.
+#[inline]
+pub fn acc_u4_scaled(acc: &mut [f32], packed: &[u8], scale: f32) {
+    debug_assert_eq!(acc.len(), packed.len() * 2);
+    debug_assert_eq!(acc.len() % 16, 0);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if has_avx2_fma() && acc.len() >= 16 {
+        // Safety: runtime-checked AVX2+FMA support and validated block-16 lengths.
+        unsafe { acc_u4_scaled_avx2(acc, packed, scale) };
+        return;
+    }
+    let blocks = acc.len() / 16;
+    for b in 0..blocks {
+        let base_a = b * 16;
+        let base_p = b * 8;
+        for k in 0..8 {
+            let byte = packed[base_p + k];
+            acc[base_a + k] += ((byte & 0x0F) as f32) * scale;
+            acc[base_a + 8 + k] += ((byte >> 4) as f32) * scale;
+        }
+    }
+}
+
 /// Accumulate `dst[i] += src[i] * w[i]` across contiguous slices (dilated dw_conv).
 #[inline]
 pub fn fmadd_slice(dst: &mut [f32], src: &[f32], w: &[f32]) {
@@ -197,6 +221,33 @@ mod avx2_impl {
             while i < n {
                 *pa.add(i) += (*pr.add(i) as f32) * scale;
                 i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub unsafe fn acc_u4_scaled_avx2(acc: &mut [f32], packed: &[u8], scale: f32) {
+        unsafe {
+            let n = acc.len();
+            let pa = acc.as_mut_ptr();
+            let pp = packed.as_ptr();
+            let vsc = _mm256_set1_ps(scale);
+            let mask0f = _mm_set1_epi8(0x0F);
+            let mut i = 0usize;
+            let mut p = 0usize;
+            while i + 16 <= n {
+                let raw64 = std::ptr::read_unaligned(pp.add(p) as *const i64);
+                let v8 = _mm_cvtsi64_si128(raw64);
+                let lo8 = _mm_and_si128(v8, mask0f);
+                let hi8 = _mm_and_si128(_mm_srli_epi16(v8, 4), mask0f);
+                let vf_lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo8));
+                let vf_hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi8));
+                let cur_lo = _mm256_loadu_ps(pa.add(i));
+                let cur_hi = _mm256_loadu_ps(pa.add(i + 8));
+                _mm256_storeu_ps(pa.add(i), _mm256_fmadd_ps(vf_lo, vsc, cur_lo));
+                _mm256_storeu_ps(pa.add(i + 8), _mm256_fmadd_ps(vf_hi, vsc, cur_hi));
+                i += 16;
+                p += 8;
             }
         }
     }
@@ -330,4 +381,7 @@ mod avx2_impl {
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use avx2_impl::{acc_i8_scaled_avx2, dot_f32_avx2, fmadd_slice_avx2, layernorm_affine_silu_avx2, silu_inplace_avx2};
+use avx2_impl::{
+    acc_i8_scaled_avx2, acc_u4_scaled_avx2, dot_f32_avx2, fmadd_slice_avx2, layernorm_affine_silu_avx2,
+    silu_inplace_avx2,
+};

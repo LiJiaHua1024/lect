@@ -13,6 +13,7 @@ import math
 import os
 import signal
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from lect._core import extract_struct_batch_py
 from train.features import BYTE_PAD_ID, DEFAULT_NUM_BUCKETS
 from train.featurize_cache import ID_TO_KIND
 from train.models import ByteCNNNet, HashLinearNet, HybridNet
@@ -39,6 +41,7 @@ class MemCachedSplit:
         need_bytes: bool,
         mmap: bool = False,
         hash_mask: int | None = None,
+        need_kd: bool = False,
     ) -> None:
         self.split = split
         self.need_hash = need_hash
@@ -50,6 +53,16 @@ class MemCachedSplit:
         self.struct = np.load(cache_dir / f"{split}_struct.npy", mmap_mode=mode)
         self.struct_dim = int(self.struct.shape[1])
         self.n = len(self.labels)
+
+        if need_kd and (cache_dir / "teacher_top8_idx.npy").exists():
+            self.kd_idx = np.load(cache_dir / "teacher_top8_idx.npy", mmap_mode="r")
+            self.kd_logits = np.load(cache_dir / "teacher_top8_logits.npy", mmap_mode="r")
+            self.kd_gold_prob = np.load(cache_dir / "teacher_gold_prob.npy", mmap_mode="r")
+            assert len(self.kd_idx) == self.n, f"KD cache length {len(self.kd_idx)} != train length {self.n}"
+        else:
+            self.kd_idx = None
+            self.kd_logits = None
+            self.kd_gold_prob = None
 
         if need_hash:
             self.hash_ids = np.load(cache_dir / f"{split}_hash_ids.npy", mmap_mode=mode)
@@ -65,16 +78,31 @@ class MemCachedSplit:
             self.byte_ids = None
             self.byte_lens = None
 
+    def get_kd_batch(
+        self,
+        idx: np.ndarray,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        if self.kd_idx is None or self.kd_logits is None or self.kd_gold_prob is None:
+            return None
+        t_idx = torch.from_numpy(np.ascontiguousarray(self.kd_idx[idx], dtype=np.int64)).to(device, non_blocking=True)
+        t_log = torch.from_numpy(np.ascontiguousarray(self.kd_logits[idx], dtype=np.float32)).to(device, non_blocking=True)
+        t_gp = torch.from_numpy(np.ascontiguousarray(self.kd_gold_prob[idx], dtype=np.float32)).to(device, non_blocking=True)
+        k_t = torch.from_numpy(np.ascontiguousarray(self.kinds[idx], dtype=np.uint8)).to(device, non_blocking=True)
+        return t_idx, t_log, t_gp, k_t
+
     def get_batch(
         self,
         idx: np.ndarray,
         device: torch.device,
         *,
         pad_mult: int = 1,
+        dyn_crop_prob: float = 0.0,
+        crop_rng: np.random.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz = len(idx)
         y = torch.from_numpy(self.labels[idx].astype(np.int64)).to(device, non_blocking=True)
-        st = torch.from_numpy(np.asarray(self.struct[idx], dtype=np.float32)).to(device, non_blocking=True)
+        st_np = np.array(self.struct[idx], dtype=np.float32, copy=True)
 
         if self.need_hash:
             assert self.hash_ids is not None and self.hash_offsets is not None
@@ -97,28 +125,104 @@ class MemCachedSplit:
 
         if self.need_bytes:
             assert self.byte_ids is not None and self.byte_lens is not None
-            blens = self.byte_lens[idx]
+            blens = np.array(self.byte_lens[idx], dtype=np.int32, copy=True)
             max_cap = int(self.byte_ids.shape[1])
             raw_max = max(8, int(blens.max()))
             if pad_mult > 1:
                 max_l = min(max_cap, max(pad_mult, ((raw_max + pad_mult - 1) // pad_mult) * pad_mult))
             else:
                 max_l = min(max_cap, raw_max)
+            b_u8_np = np.ascontiguousarray(self.byte_ids[idx, :max_l])
+
+            # Online dynamic 1-4 word-boundary cropping on clean native (>28B) & long romanized (>36B)
+            # with exact Rust 50-dim struct feature recomputation.
+            if dyn_crop_prob > 0.0 and crop_rng is not None:
+                k_batch = self.kinds[idx]
+                elig_nat = np.flatnonzero((k_batch == 0) & (blens > 28))
+                elig_rom = np.flatnonzero((k_batch == 4) & (blens > 36))
+                chosen_parts: list[np.ndarray] = []
+                if len(elig_nat) > 0:
+                    chosen_parts.append(elig_nat[crop_rng.random(len(elig_nat)) < dyn_crop_prob])
+                if len(elig_rom) > 0:
+                    chosen_parts.append(elig_rom[crop_rng.random(len(elig_rom)) < (dyn_crop_prob * 0.5)])
+                chosen = np.concatenate(chosen_parts) if chosen_parts else np.empty(0, dtype=np.int64)
+                if len(chosen) > 0:
+                    b_u8_np = b_u8_np.copy()
+                    cropped_texts: list[str] = []
+                    cropped_pos: list[int] = []
+                    for k in chosen.tolist():
+                        raw_s = bytes(b_u8_np[k, : int(blens[k])]).decode("utf-8", errors="ignore").strip()
+                        if not raw_s:
+                            continue
+                        if " " in raw_s:
+                            words = raw_s.split()
+                            if len(words) < 2:
+                                continue
+                            r = float(crop_rng.random())
+                            w_cnt = 1 if r < 0.45 else (2 if r < 0.75 else (3 if r < 0.90 else 4))
+                            w_cnt = min(w_cnt, len(words))
+                            s0 = int(crop_rng.integers(0, len(words) - w_cnt + 1))
+                            sub = " ".join(words[s0 : s0 + w_cnt])
+                        else:
+                            if len(raw_s) < 4:
+                                continue
+                            c_len = int(crop_rng.integers(2, min(14, len(raw_s))))
+                            s0 = int(crop_rng.integers(0, len(raw_s) - c_len + 1))
+                            sub = raw_s[s0 : s0 + c_len]
+                        sub_b = sub.encode("utf-8", errors="ignore")[:max_l]
+                        # Guard against cropping bare numbers/dates/plates/URLs/code tokens (e.g. "25.10",
+                        # "2024", "V 266000", "foo_bar") out of clean prose and mislabeling them as non-noise.
+                        # Count Unicode Letter ('L') + Combining Mark ('M') so Indic/SEA vowel signs stay intact.
+                        if (
+                            len(sub_b) >= 2
+                            and "://" not in sub
+                            and not any(ch in sub for ch in ("@", "_", "/", "\\", "{", "}", "[", "]", "=", "<", ">"))
+                        ):
+                            letter_cnt = 0
+                            lm_cnt = 0
+                            digit_cnt = 0
+                            non_ws = 0
+                            for ch in sub:
+                                if ch.isspace():
+                                    continue
+                                non_ws += 1
+                                cat0 = unicodedata.category(ch)[0]
+                                if cat0 == "L":
+                                    letter_cnt += 1
+                                    lm_cnt += 1
+                                elif cat0 == "M":
+                                    lm_cnt += 1
+                                elif cat0 == "N":
+                                    digit_cnt += 1
+                            max_dig = 0.25 if int(k_batch[k]) == 4 else 0.20
+                            if (
+                                letter_cnt >= 2
+                                and non_ws > 0
+                                and (lm_cnt / non_ws) >= 0.65
+                                and (digit_cnt / non_ws) <= max_dig
+                            ):
+                                b_u8_np[k, : len(sub_b)] = np.frombuffer(sub_b, dtype=np.uint8)
+                                blens[k] = len(sub_b)
+                                cropped_texts.append(sub)
+                                cropped_pos.append(k)
+                    if cropped_texts:
+                        new_st = np.asarray(extract_struct_batch_py(cropped_texts), dtype=np.float32)
+                        st_np[cropped_pos, : self.struct_dim] = new_st[:, : self.struct_dim]
+
             if device.type == "cuda":
-                b_u8 = torch.from_numpy(np.ascontiguousarray(self.byte_ids[idx, :max_l])).to(
-                    device, non_blocking=True
-                )
-                bl_t = torch.from_numpy(blens.astype(np.int32)).to(device, non_blocking=True)
+                b_u8 = torch.from_numpy(b_u8_np).to(device, non_blocking=True)
+                bl_t = torch.from_numpy(blens).to(device, non_blocking=True)
                 pos = torch.arange(max_l, device=device, dtype=torch.int32).unsqueeze(0)
                 b_ids = torch.where(pos >= bl_t.unsqueeze(1), BYTE_PAD_ID, b_u8.to(torch.long))
             else:
-                raw_b = np.asarray(self.byte_ids[idx, :max_l], dtype=np.int64)
-                pos_np = np.arange(max_l, dtype=np.uint16)[None, :]
+                raw_b = b_u8_np.astype(np.int64)
+                pos_np = np.arange(max_l, dtype=np.int32)[None, :]
                 raw_b[pos_np >= blens[:, None]] = BYTE_PAD_ID
                 b_ids = torch.from_numpy(raw_b)
         else:
             b_ids = torch.empty(0, dtype=torch.long, device=device)
 
+        st = torch.from_numpy(st_np).to(device, non_blocking=True)
         return h_ids, h_off, b_ids, st, y
 
 
@@ -129,7 +233,7 @@ def _atomic_torch_save(obj: dict[str, Any], path: Path) -> None:
 
 
 def _make_epoch_batches(
-    n: int,
+    indices: np.ndarray,
     batch_size: int,
     *,
     seed: int,
@@ -139,7 +243,8 @@ def _make_epoch_batches(
 ) -> list[np.ndarray]:
     """Deterministically build epoch mini-batches (optionally length-bucketed, then batch-shuffled)."""
     ep_rng = np.random.default_rng(seed + epoch * 1_000_003)
-    perm = ep_rng.permutation(n)
+    perm = ep_rng.permutation(indices)
+    n = len(perm)
     if bucket_by_length and byte_lens is not None:
         keys = byte_lens[perm].astype(np.float32) + ep_rng.uniform(0.0, 8.0, size=n).astype(np.float32)
         perm = perm[np.argsort(keys, kind="mergesort")]
@@ -327,8 +432,12 @@ def train_experiment(args: argparse.Namespace) -> None:
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     if device.type == "cuda":
-        torch.backends.cudnn.benchmark = True
+        # Keep cuDNN deterministic/low-workspace and enforce a hard 72% VRAM ceiling on Windows WDDM
+        # so PyTorch's caching allocator can NEVER spill into slow PCIe Shared GPU Memory.
+        torch.backends.cudnn.benchmark = False
         torch.set_float32_matmul_precision("high")
+        if hasattr(torch.cuda, "set_per_process_memory_fraction"):
+            torch.cuda.set_per_process_memory_fraction(0.72)
 
     cache_dir = args.data_dir / "cache"
     need_hash = args.arch in ("hash_linear", "hybrid")
@@ -344,13 +453,29 @@ def train_experiment(args: argparse.Namespace) -> None:
         else None
     )
     train_ds = MemCachedSplit(
-        cache_dir, "train", need_hash=need_hash, need_bytes=need_bytes, mmap=args.mmap, hash_mask=hash_mask
+        cache_dir,
+        "train",
+        need_hash=need_hash,
+        need_bytes=need_bytes,
+        mmap=args.mmap,
+        hash_mask=hash_mask,
+        need_kd=(args.kd_alpha > 0.0),
     )
     dev_ds = MemCachedSplit(
         cache_dir, "dev", need_hash=need_hash, need_bytes=need_bytes, mmap=False, hash_mask=hash_mask
     )
     struct_dim = train_ds.struct_dim
-    print(f"[{args.name}] Train={train_ds.n:,} | Dev={dev_ds.n:,} | Classes={NUM_CLASSES} | StructDim={struct_dim}", flush=True)
+    if args.max_train_samples > 0 and args.max_train_samples < train_ds.n:
+        sub_rng = np.random.default_rng(args.seed + 777)
+        train_indices = sub_rng.choice(train_ds.n, size=args.max_train_samples, replace=False)
+        train_indices.sort()
+    else:
+        train_indices = np.arange(train_ds.n, dtype=np.int64)
+    print(
+        f"[{args.name}] Train={len(train_indices):,}/{train_ds.n:,} | Dev={dev_ds.n:,} | "
+        f"Classes={NUM_CLASSES} | StructDim={struct_dim} | DynCrop={args.dyn_crop_prob} | EMA={args.ema_decay}",
+        flush=True,
+    )
 
     if args.arch == "hash_linear":
         model: nn.Module = HashLinearNet(
@@ -393,6 +518,10 @@ def train_experiment(args: argparse.Namespace) -> None:
         raise ValueError(f"Unknown arch: {args.arch}")
 
     model.to(device)
+    if args.init_from is not None and not (args.resume and (args.out_dir / f"{args.name}_resume.pt").exists()):
+        init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        model.load_state_dict(init_ckpt["state_dict"])
+        print(f"[{args.name}] Initialized weights from {args.init_from}", flush=True)
     total_params = sum(p.numel() for p in model.parameters())
     dense_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith("emb."))
     print(f"[{args.name}] Total params: {total_params:,} (dense={dense_params:,})", flush=True)
@@ -408,7 +537,7 @@ def train_experiment(args: argparse.Namespace) -> None:
     except (RuntimeError, TypeError):
         optimizer = torch.optim.AdamW(param_groups)
 
-    steps_per_epoch = math.ceil(train_ds.n / args.batch_size)
+    steps_per_epoch = math.ceil(len(train_indices) / args.batch_size)
     total_steps = steps_per_epoch * args.epochs
     warmup_steps = max(100, int(total_steps * 0.04))
 
@@ -425,6 +554,11 @@ def train_experiment(args: argparse.Namespace) -> None:
     has_aux = isinstance(model, ByteCNNNet) and model.noise_head is not None
     bucket_by_length = bool(args.bucket_by_length and need_bytes)
     pad_mult = 16 if bucket_by_length else 1
+
+    ema_decay = float(args.ema_decay)
+    ema_state: dict[str, torch.Tensor] | None = (
+        {k: v.detach().clone().float() for k, v in model.state_dict().items()} if ema_decay > 0.0 else None
+    )
 
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -449,6 +583,10 @@ def train_experiment(args: argparse.Namespace) -> None:
                 f"and bucket_by_length ({ckpt.get('bucket_by_length')})."
             )
         model.load_state_dict(ckpt["model_state_dict"])
+        if ema_state is not None and "ema_state_dict" in ckpt and ckpt["ema_state_dict"] is not None:
+            for k, v in ckpt["ema_state_dict"].items():
+                if k in ema_state:
+                    ema_state[k].copy_(v.to(ema_state[k].device, dtype=ema_state[k].dtype))
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         global_step = int(ckpt["global_step"])
         if int(ckpt.get("total_epochs", args.epochs)) == args.epochs:
@@ -492,6 +630,7 @@ def train_experiment(args: argparse.Namespace) -> None:
             "name": args.name,
             "config": model.config_dict(),  # type: ignore[operator]
             "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "ema_state_dict": ({k: v.detach().cpu() for k, v in ema_state.items()} if ema_state is not None else None),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
             "next_epoch": next_epoch,
@@ -519,13 +658,14 @@ def train_experiment(args: argparse.Namespace) -> None:
         for epoch in range(start_epoch, args.epochs + 1):
             model.train()
             batches = _make_epoch_batches(
-                train_ds.n,
+                train_indices,
                 args.batch_size,
                 seed=args.seed,
                 epoch=epoch,
                 byte_lens=train_ds.byte_lens,
                 bucket_by_length=bucket_by_length,
             )
+            crop_rng = np.random.default_rng(args.seed + epoch * 999_983)
             t_ep = time.perf_counter()
             running_loss = 0.0
             running_steps = 0
@@ -533,30 +673,98 @@ def train_experiment(args: argparse.Namespace) -> None:
 
             for b_idx in range(ep_start_idx, len(batches)):
                 idx = batches[b_idx]
-                h_ids, h_off, b_ids, st, y = train_ds.get_batch(idx, device, pad_mult=pad_mult)
+                h_ids, h_off, b_ids, st, y = train_ds.get_batch(
+                    idx,
+                    device,
+                    pad_mult=pad_mult,
+                    dyn_crop_prob=args.dyn_crop_prob,
+                    crop_rng=crop_rng,
+                )
+                kd_pack = train_ds.get_kd_batch(idx, device) if args.kd_alpha > 0.0 else None
 
                 optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                    if has_aux:
-                        logits, n_logit = model.forward_with_aux(h_ids, h_off, b_ids, st)  # type: ignore[operator]
-                        loss = F.cross_entropy(logits.float(), y, label_smoothing=args.label_smoothing)
-                        if n_logit is not None:
-                            y_noise = ((y == zxx_id) | (y == und_id)).float()
+                # Byte-budget adaptive micro-batching: caps single-step (micro_bsz * seq_len) <= 49,152 bytes
+                # so peak activation VRAM stays < 3.5 GB across ALL lengths L=16..192 while staying
+                # mathematically identical (LayerNorm-only) to full `batch_size`.
+                bsz_cur = len(idx)
+                micro_bsz = bsz_cur
+                if device.type == "cuda" and need_bytes and not need_hash and args.max_long_micro_bsz > 0:
+                    seq_l = max(1, int(b_ids.size(1)))
+                    byte_budget = args.max_long_micro_bsz * 112  # default 448 * 112 ~= 50,176 byte-tokens
+                    dyn_mb = max(64, (byte_budget // seq_l // 32) * 32)
+                    if bsz_cur > dyn_mb:
+                        # Split evenly across minimal number of chunks for uniform cuDNN shapes
+                        n_chunks = math.ceil(bsz_cur / dyn_mb)
+                        micro_bsz = math.ceil(bsz_cur / n_chunks)
+
+                step_loss_val = 0.0
+                kd_temp = float(args.kd_temp)
+                kd_alpha = float(args.kd_alpha)
+                dirty_gp_th = float(args.dirty_gp_thresh)
+                for mb0 in range(0, bsz_cur, micro_bsz):
+                    mb1 = min(bsz_cur, mb0 + micro_bsz)
+                    scale = (mb1 - mb0) / bsz_cur
+                    mb_b = b_ids[mb0:mb1] if need_bytes else b_ids
+                    mb_st = st[mb0:mb1]
+                    mb_y = y[mb0:mb1]
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                        if has_aux:
+                            logits, n_logit = model.forward_with_aux(h_ids, h_off, mb_b, mb_st)  # type: ignore[operator]
+                        else:
+                            logits = model(h_ids, h_off, mb_b, mb_st)
+                            n_logit = None
+
+                        logits_f = logits.float()
+                        if kd_pack is not None:
+                            t_idx_all, t_log_all, t_gp_all, k_all = kd_pack
+                            t_idx = t_idx_all[mb0:mb1]
+                            t_log = t_log_all[mb0:mb1]
+                            t_gp = t_gp_all[mb0:mb1]
+                            mb_k = k_all[mb0:mb1]
+
+                            ce_row = F.cross_entropy(
+                                logits_f, mb_y, label_smoothing=args.label_smoothing, reduction="none"
+                            )
+                            s_logp_t = F.log_softmax(logits_f / kd_temp, dim=1).gather(1, t_idx)
+                            t_p_t = F.softmax(t_log / kd_temp, dim=1)
+                            kd_row = -(t_p_t * (s_logp_t - torch.log(t_p_t.clamp_min(1e-7)))).sum(dim=1) * (
+                                kd_temp * kd_temp
+                            )
+                            # Auto-denoise raw native crawl rows where 278M teacher strongly disagrees
+                            t_top1_p = F.softmax(t_log, dim=1)[:, 0]
+                            is_dirty = (mb_k == 0) & (t_gp < dirty_gp_th) & (t_top1_p > 0.85)
+                            w_kd = torch.where(is_dirty, torch.ones_like(ce_row), torch.full_like(ce_row, kd_alpha))
+                            mb_loss = ((1.0 - w_kd) * ce_row + w_kd * kd_row).mean()
+                        else:
+                            mb_loss = F.cross_entropy(logits_f, mb_y, label_smoothing=args.label_smoothing)
+
+                        if has_aux and n_logit is not None:
+                            y_noise = ((mb_y == zxx_id) | (mb_y == und_id)).float()
                             bce = F.binary_cross_entropy_with_logits(
                                 n_logit.float(), y_noise, pos_weight=pos_weight_t
                             )
-                            loss = loss + args.noise_loss_weight * bce
-                    else:
-                        logits = model(h_ids, h_off, b_ids, st)
-                        loss = F.cross_entropy(logits.float(), y, label_smoothing=args.label_smoothing)
-                loss.backward()
+                            mb_loss = mb_loss + args.noise_loss_weight * bce
+                    (mb_loss * scale).backward()
+                    step_loss_val += float(mb_loss.item()) * scale
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
                 optimizer.step()
                 scheduler.step()
 
+                if ema_state is not None:
+                    with torch.no_grad():
+                        d_eff = min(ema_decay, (1.0 + global_step) / (10.0 + global_step))
+                        for k, v in model.state_dict().items():
+                            if v.is_floating_point():
+                                ema_state[k].mul_(d_eff).add_(v.detach().float(), alpha=1.0 - d_eff)
+                            else:
+                                ema_state[k].copy_(v)
+
                 global_step += 1
-                running_loss += float(loss.item())
+                running_loss += step_loss_val
                 running_steps += 1
+
+                if device.type == "cuda" and (global_step & 15) == 0 and torch.cuda.memory_reserved() > 6_200_000_000:
+                    torch.cuda.empty_cache()
 
                 if global_step % args.log_every == 0 or global_step == 1:
                     avg_l = running_loss / running_steps
@@ -578,30 +786,47 @@ def train_experiment(args: argparse.Namespace) -> None:
                 if args.save_every_sec > 0 and (time.perf_counter() - last_save_t) >= args.save_every_sec:
                     _save_resume(epoch, b_idx + 1, finished=False)
 
-            eval_bs = min(1024, args.batch_size)
+            eval_bs = min(512, args.batch_size) if need_bytes else min(1024, args.batch_size)
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             dev_metrics, _, _, _ = evaluate_dev(model, dev_ds, device, batch_size=eval_bs)
+            cand_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            cand_metrics = dev_metrics
+            ema_note = ""
+            if ema_state is not None:
+                raw_backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                model.load_state_dict(ema_state)
+                ema_metrics, _, _, _ = evaluate_dev(model, dev_ds, device, batch_size=eval_bs)
+                ema_note = f" | ema_loss={ema_metrics['val_loss']:.4f} ema_acc={ema_metrics['val_acc']*100:.2f}%"
+                ema_wins = (
+                    ema_metrics["val_acc"] > dev_metrics["val_acc"]
+                    if args.select_by == "val_acc"
+                    else ema_metrics["val_loss"] < dev_metrics["val_loss"]
+                )
+                if ema_wins:
+                    cand_state = {k: v.detach().cpu().clone() for k, v in ema_state.items()}
+                    cand_metrics = ema_metrics
+                model.load_state_dict(raw_backup)
             ep_sec = time.perf_counter() - t_ep
             print(
                 f"[epoch {epoch}] val_loss={dev_metrics['val_loss']:.4f} val_acc={dev_metrics['val_acc']*100:.2f}% "
-                f"val_f1={dev_metrics['val_macro_f1']*100:.2f}% ep_sec={ep_sec:.1f}s kinds={dev_metrics['by_kind']}",
+                f"val_f1={dev_metrics['val_macro_f1']*100:.2f}%{ema_note} ep_sec={ep_sec:.1f}s kinds={cand_metrics['by_kind']}",
                 flush=True,
             )
             is_better = (
-                dev_metrics["val_acc"] > best_score
+                cand_metrics["val_acc"] > best_score
                 if args.select_by == "val_acc"
-                else dev_metrics["val_loss"] < best_score
+                else cand_metrics["val_loss"] < best_score
             )
             if is_better:
-                best_score = dev_metrics["val_acc"] if args.select_by == "val_acc" else dev_metrics["val_loss"]
-                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                best_score = cand_metrics["val_acc"] if args.select_by == "val_acc" else cand_metrics["val_loss"]
+                best_state = cand_state
                 _atomic_torch_save(
                     {
                         "name": args.name,
                         "epoch": epoch,
                         "best_score": best_score,
-                        "dev_metrics": dev_metrics,
+                        "dev_metrics": cand_metrics,
                         "state_dict": best_state,
                     },
                     best_path,
@@ -619,7 +844,9 @@ def train_experiment(args: argparse.Namespace) -> None:
     model.load_state_dict(best_state)
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    final_metrics, dev_logits, dev_noise, dev_y = evaluate_dev(model, dev_ds, device, batch_size=min(1024, args.batch_size))
+    final_metrics, dev_logits, dev_noise, dev_y = evaluate_dev(
+        model, dev_ds, device, batch_size=min(512, args.batch_size) if need_bytes else min(1024, args.batch_size)
+    )
     temp, rel_thresh, noise_thresh, ece, cal_nll = fit_temperature_and_threshold(
         dev_logits, dev_y, dev_ds.kinds, dev_noise
     )
@@ -685,6 +912,13 @@ def main() -> None:
     parser.add_argument("--branch-channels", type=int, default=128)
     parser.add_argument("--cnn-out-dim", type=int, default=320)
     parser.add_argument("--dilated-blocks", type=int, default=2)
+    parser.add_argument("--ema-decay", type=float, default=0.0)
+    parser.add_argument("--dyn-crop-prob", type=float, default=0.0)
+    parser.add_argument("--max-train-samples", type=int, default=0)
+    parser.add_argument("--max-long-micro-bsz", type=int, default=448)
+    parser.add_argument("--kd-alpha", type=float, default=0.0)
+    parser.add_argument("--kd-temp", type=float, default=2.0)
+    parser.add_argument("--dirty-gp-thresh", type=float, default=0.02)
     parser.add_argument("--norm-type", choices=["layernorm", "groupnorm"], default="layernorm")
     parser.add_argument("--noise-head", action="store_true", default=True)
     parser.add_argument("--no-noise-head", dest="noise_head", action="store_false")
@@ -701,6 +935,7 @@ def main() -> None:
     parser.add_argument("--log-every", type=int, default=200)
     parser.add_argument("--save-every-sec", type=int, default=300)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--init-from", type=Path, default=None)
     parser.add_argument("--bucket-by-length", action="store_true", default=True)
     parser.add_argument("--no-bucket-by-length", dest="bucket_by_length", action="store_false")
     parser.add_argument("--mmap", action="store_true")

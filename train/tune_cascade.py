@@ -35,8 +35,9 @@ def _collect_dev_outputs(
 
     chunks: list[np.ndarray] = []
     n_chunks: list[np.ndarray] = []
-    for start in range(0, dev_ds.n, 1024):
-        idx = np.arange(start, min(dev_ds.n, start + 1024))
+    bsz = 512 if has_aux else 1024
+    for start in range(0, dev_ds.n, bsz):
+        idx = np.arange(start, min(dev_ds.n, start + bsz))
         h_ids, h_off, b_ids, st, _ = dev_ds.get_batch(idx, device)
         if hash_mask is not None and h_ids.numel() > 0:
             h_ids = h_ids & hash_mask

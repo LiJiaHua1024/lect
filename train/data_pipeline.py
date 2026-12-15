@@ -519,6 +519,7 @@ def build_corpus(
     exclude_cousin_hard: bool = False,
     gemini_dir: Path | None = None,
     gemini_v03_dir: Path | None = None,
+    gemini_v04_dir: Path | None = None,
 ) -> None:
     t0 = time.perf_counter()
     refresh_set = refresh_labels or set()
@@ -570,11 +571,21 @@ def build_corpus(
     decontam_dropped_raw = 0
     total_raw_checked = 0
 
+    dirty_exclusions: set[tuple[str, str]] = set()
+    if gemini_v04_dir is not None and (gemini_v04_dir / "task_c_audit_dirty_exclusions.jsonl.zst").exists():
+        for rec in _load_jsonl_zst(gemini_v04_dir / "task_c_audit_dirty_exclusions.jsonl.zst"):
+            dirty_exclusions.add((str(rec["raw_label"]), str(rec["text"]).strip().casefold()))
+        print(f"  Loaded {len(dirty_exclusions):,} Gemini v0.4 audited dirty-label exclusions.", flush=True)
+
+    dirty_dropped_raw = 0
     for lbl in sorted(V1_CORE_NATIVE_LABELS):
         rows = raw_by_label.get(lbl, [])
         clean_rows: list[dict[str, str]] = []
         for r in rows:
             total_raw_checked += 1
+            if dirty_exclusions and (lbl, r["text"].strip().casefold()) in dirty_exclusions:
+                dirty_dropped_raw += 1
+                continue
             if decontam.is_contaminated(r["text"]):
                 decontam_dropped_raw += 1
                 continue
@@ -586,7 +597,7 @@ def build_corpus(
 
     print(
         f"  Checked {total_raw_checked:,} raw lines -> dropped {decontam_dropped_raw:,} contaminated "
-        f"({decontam_dropped_raw / max(1, total_raw_checked) * 100:.3f}%) in {time.perf_counter()-t_dc:.1f}s",
+        f"+ {dirty_dropped_raw:,} audited dirty labels in {time.perf_counter()-t_dc:.1f}s",
         flush=True,
     )
 
@@ -605,6 +616,10 @@ def build_corpus(
     gemini_v03_cousin_dev: list[dict[str, Any]] = []
     gemini_v03_code_train: list[dict[str, Any]] = []
     gemini_v03_code_dev: list[dict[str, Any]] = []
+    gemini_v04_lex_train: list[dict[str, Any]] = []
+    gemini_v04_lex_dev: list[dict[str, Any]] = []
+    gemini_v04_gap_train: list[dict[str, Any]] = []
+    gemini_v04_gap_dev: list[dict[str, Any]] = []
     gemini_rom_train_counts: Counter[str] = Counter()
 
     def _split_gemini(rows: list[dict[str, Any]], dev_frac: float = 0.08) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -629,8 +644,9 @@ def build_corpus(
         return tr_out, dv_out
 
     rom_combined_raw: list[dict[str, Any]] = []
+    adj_combined_raw: list[dict[str, Any]] = []
     if gemini_dir is not None and gemini_dir.exists():
-        gemini_a_train, gemini_a_dev = _split_gemini(_load_jsonl_zst(gemini_dir / "task_a_adjudicated.jsonl.zst"))
+        adj_combined_raw.extend(_load_jsonl_zst(gemini_dir / "task_a_adjudicated.jsonl.zst"))
         rom_combined_raw.extend(_load_jsonl_zst(gemini_dir / "task_b_romanized.jsonl.zst"))
         gemini_c_train, gemini_c_dev = _split_gemini(_load_jsonl_zst(gemini_dir / "task_c_mixed.jsonl.zst"))
 
@@ -643,18 +659,47 @@ def build_corpus(
             _load_jsonl_zst(gemini_v03_dir / "target_c_code.jsonl.zst")
         )
 
+    if gemini_v04_dir is not None and gemini_v04_dir.exists():
+        if (gemini_v04_dir / "task_a_lexicon.jsonl.zst").exists():
+            gemini_v04_lex_train, gemini_v04_lex_dev = _split_gemini(
+                _load_jsonl_zst(gemini_v04_dir / "task_a_lexicon.jsonl.zst")
+            )
+        if (gemini_v04_dir / "task_b_gaps.jsonl.zst").exists():
+            gap_latn_raw: list[dict[str, Any]] = []
+            for r in _load_jsonl_zst(gemini_v04_dir / "task_b_gaps.jsonl.zst"):
+                if r.get("label") in V1_CORE_ROMANIZED_LABELS:
+                    rom_combined_raw.append(r)
+                else:
+                    gap_latn_raw.append(r)
+            gemini_v04_gap_train, gemini_v04_gap_dev = _split_gemini(gap_latn_raw)
+        if (gemini_v04_dir / "task_c_audit_gold.jsonl.zst").exists():
+            adj_combined_raw.extend(_load_jsonl_zst(gemini_v04_dir / "task_c_audit_gold.jsonl.zst"))
+
+    if adj_combined_raw:
+        gemini_a_train, gemini_a_dev = _split_gemini(adj_combined_raw)
+
     if rom_combined_raw:
         gemini_b_train, gemini_b_dev = _split_gemini(rom_combined_raw)
         gemini_rom_train_counts = Counter(r["label"] for r in gemini_b_train)
 
-    if gemini_a_train or gemini_b_train or gemini_c_train or gemini_v03_cousin_train or gemini_v03_code_train:
+    if (
+        gemini_a_train
+        or gemini_b_train
+        or gemini_c_train
+        or gemini_v03_cousin_train
+        or gemini_v03_code_train
+        or gemini_v04_lex_train
+        or gemini_v04_gap_train
+    ):
         print(
             f"  Loaded Gemini gold sets: "
             f"Adj={len(gemini_a_train)}/{len(gemini_a_dev)}, "
             f"Rom={len(gemini_b_train)}/{len(gemini_b_dev)} ({len(gemini_rom_train_counts)} targets), "
             f"Mix={len(gemini_c_train)}/{len(gemini_c_dev)}, "
             f"ShortCousin={len(gemini_v03_cousin_train)}/{len(gemini_v03_cousin_dev)}, "
-            f"Code={len(gemini_v03_code_train)}/{len(gemini_v03_code_dev)}",
+            f"Code={len(gemini_v03_code_train)}/{len(gemini_v03_code_dev)}, "
+            f"LexV04={len(gemini_v04_lex_train)}/{len(gemini_v04_lex_dev)}, "
+            f"GapV04={len(gemini_v04_gap_train)}/{len(gemini_v04_gap_dev)}",
             flush=True,
         )
 
@@ -827,6 +872,8 @@ def build_corpus(
         gc_rows = gemini_c_dev if is_dev else gemini_c_train
         gcus_rows = gemini_v03_cousin_dev if is_dev else gemini_v03_cousin_train
         gcod_rows = gemini_v03_code_dev if is_dev else gemini_v03_code_train
+        glex_rows = gemini_v04_lex_dev if is_dev else gemini_v04_lex_train
+        ggap_rows = gemini_v04_gap_dev if is_dev else gemini_v04_gap_train
 
         for r in ga_rows:
             s = r["text"].strip()
@@ -889,6 +936,28 @@ def build_corpus(
                     sl = s[: rng.randint(16, min(68, len(s) - 4))].strip()
                     if len(sl) >= 8:
                         _maybe_add(sl, "zxx_Zxxx", "gemini_code_slice", "zxx")
+
+        for r in glex_rows:
+            s = r["text"].strip()
+            lbl = r["label"]
+            _maybe_add(s, lbl, "gemini_lex_v04", "short_crop")
+            if not is_dev:
+                # 2nd view with alternate casing (lowercase vs capitalized) for 1-3 word lexical recall
+                alt = s.lower() if s != s.lower() else s.capitalize()
+                _maybe_add(alt, lbl, "gemini_lex_v04_case", "short_crop")
+
+        for r in ggap_rows:
+            s = r["text"].strip()
+            lbl = r["label"]
+            _maybe_add(s, lbl, "gemini_gap_v04", "short_crop")
+            if not is_dev:
+                _maybe_add(s.lower(), lbl, "gemini_gap_v04_low", "short_crop")
+                if len(s) >= 18:
+                    c_sh = random_short_crop(s, rng, min_chars=8, max_chars=26)
+                    if len(c_sh) >= 6:
+                        _maybe_add(c_sh, lbl, "gemini_gap_v04_crop", "short_crop")
+                else:
+                    _maybe_add(s, lbl, "gemini_gap_v04_up", "short_crop")
 
         rng.shuffle(records)
         return records
@@ -986,7 +1055,7 @@ def build_corpus(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build source-disjoint decontaminated lect corpus.")
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v4")
-    parser.add_argument("--preset", choices=["pilot", "scale_v2", "scale_v2b", "scale_v3", "scale_v4"], default="scale_v4")
+    parser.add_argument("--preset", choices=["pilot", "scale_v2", "scale_v2b", "scale_v3", "scale_v4", "scale_v5"], default="scale_v4")
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--base-target", type=int, default=None)
     parser.add_argument("--priority-target", type=int, default=None)
@@ -1002,6 +1071,7 @@ def main() -> None:
     parser.add_argument("--exclude-cousin-hard", action="store_true")
     parser.add_argument("--gemini-dir", type=Path, default=None)
     parser.add_argument("--gemini-v03-dir", type=Path, default=None)
+    parser.add_argument("--gemini-v04-dir", type=Path, default=None)
     args = parser.parse_args()
 
     if args.preset == "pilot":
@@ -1032,6 +1102,7 @@ def main() -> None:
         exclude_cousin_hard=args.exclude_cousin_hard or (args.gemini_dir is not None),
         gemini_dir=args.gemini_dir,
         gemini_v03_dir=args.gemini_v03_dir,
+        gemini_v04_dir=args.gemini_v04_dir,
     )
 
 

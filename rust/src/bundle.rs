@@ -142,7 +142,7 @@ impl LectBundle {
             return Err(format!("Expected {expected_dtype} for {name}, got {}", td.dtype));
         }
         let elem_size = match expected_dtype {
-            "i8" => 1,
+            "i8" | "u4" => 1,
             "f16" => 2,
             "f32" => 4,
             _ => return Err(format!("Unsupported dtype {expected_dtype}")),
@@ -157,6 +157,12 @@ impl LectBundle {
     pub fn slice_i8(&self, sp: TensorSpan) -> &[i8] {
         // Safety: validated at open() + span()
         unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().add(sp.byte_start) as *const i8, sp.elem_len) }
+    }
+
+    #[inline]
+    pub fn slice_u8(&self, sp: TensorSpan) -> &[u8] {
+        // Safety: validated at open() + span()
+        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().add(sp.byte_start), sp.elem_len) }
     }
 
     #[inline]

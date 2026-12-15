@@ -10,11 +10,14 @@ use crate::features::{
     D_STRUCT, DEFAULT_MAX_HASHES, FeatureWorkspace, extract_hash_ids_into,
     extract_struct_features, extract_var_byte_ids_into, looks_like_clean_prose,
 };
+use crate::normalize::normalize_homoglyphs_into;
 use crate::stage1::{Stage1Spans, Stage1Workspace};
 use crate::stage2::{Stage2Spans, Stage2Workspace};
 
 #[derive(Default)]
 struct ThreadWorkspace {
+    homoglyph_buf: String,
+    homoglyph_chars: Vec<char>,
     feat: FeatureWorkspace,
     s1: Stage1Workspace,
     s2: Stage2Workspace,
@@ -158,21 +161,23 @@ impl LectEngine {
         self.total_calls.fetch_add(1, Ordering::Relaxed);
         let h = &self.bundle.header;
 
-        let (st_feats, char_len) = extract_struct_features(text, &mut ws.feat);
+        let clean_text =
+            normalize_homoglyphs_into(text, &mut ws.homoglyph_buf, &mut ws.homoglyph_chars);
+        let (st_feats, char_len) = extract_struct_features(clean_text, &mut ws.feat);
 
         // Stage2-only diagnostic mode
         if mode == InferenceMode::Stage2Only
             && let Some(s2) = &self.s2
         {
             self.stage2_calls.fetch_add(1, Ordering::Relaxed);
-            extract_var_byte_ids_into(text, s2.max_bytes, &mut ws.feat);
+            extract_var_byte_ids_into(clean_text, s2.max_bytes, &mut ws.feat);
             let np = s2.forward(&self.bundle, &ws.feat.byte_ids, &st_feats, &mut ws.s2, &mut ws.logits1);
             let rel_th = h.stage2.as_ref().map(|m| m.rel_thresh).unwrap_or(h.stage1.rel_thresh);
             return (rel_th, np, true);
         }
 
         // Always compute Stage-1 first
-        extract_hash_ids_into(text, self.s1.num_buckets, DEFAULT_MAX_HASHES, &mut ws.feat);
+        extract_hash_ids_into(clean_text, self.s1.num_buckets, DEFAULT_MAX_HASHES, &mut ws.feat);
         self.s1.forward(&self.bundle, &ws.feat.hash_ids, &st_feats, &mut ws.s1, &mut ws.logits1);
 
         if mode == InferenceMode::Fast || self.s2.is_none() {
@@ -207,7 +212,7 @@ impl LectEngine {
 
         // Invoke Stage-2 LayerNorm ByteCNN
         self.stage2_calls.fetch_add(1, Ordering::Relaxed);
-        extract_var_byte_ids_into(text, s2.max_bytes, &mut ws.feat);
+        extract_var_byte_ids_into(clean_text, s2.max_bytes, &mut ws.feat);
         let noise_p = s2.forward(&self.bundle, &ws.feat.byte_ids, &st_feats, &mut ws.s2, &mut ws.logits2);
         let w1 = casc.s1_weight;
         let w2 = 1.0 - w1;
@@ -315,12 +320,15 @@ impl LectEngine {
     /// Diagnostic hook for strict Python-vs-Rust unit tests.
     pub fn debug_features(&self, text: &str) -> (Vec<u32>, [f32; D_STRUCT], Vec<u16>) {
         TLS_WS.with(|cell| {
-            let mut ws = cell.borrow_mut();
+            let mut guard = cell.borrow_mut();
+            let ws = &mut *guard;
             let h = &self.bundle.header;
-            extract_hash_ids_into(text, h.stage1.num_buckets, DEFAULT_MAX_HASHES, &mut ws.feat);
-            let (st, _) = extract_struct_features(text, &mut ws.feat);
+            let clean_text =
+                normalize_homoglyphs_into(text, &mut ws.homoglyph_buf, &mut ws.homoglyph_chars);
+            extract_hash_ids_into(clean_text, h.stage1.num_buckets, DEFAULT_MAX_HASHES, &mut ws.feat);
+            let (st, _) = extract_struct_features(clean_text, &mut ws.feat);
             let max_b = h.stage2.as_ref().map(|m| m.max_bytes).unwrap_or(192);
-            extract_var_byte_ids_into(text, max_b, &mut ws.feat);
+            extract_var_byte_ids_into(clean_text, max_b, &mut ws.feat);
             (ws.feat.hash_ids.clone(), st, ws.feat.byte_ids.clone())
         })
     }
@@ -330,12 +338,14 @@ impl LectEngine {
         TLS_WS.with(|cell| {
             let mut guard = cell.borrow_mut();
             let ws = &mut *guard;
-            let (st_feats, _) = extract_struct_features(text, &mut ws.feat);
-            extract_hash_ids_into(text, self.s1.num_buckets, DEFAULT_MAX_HASHES, &mut ws.feat);
+            let clean_text =
+                normalize_homoglyphs_into(text, &mut ws.homoglyph_buf, &mut ws.homoglyph_chars);
+            let (st_feats, _) = extract_struct_features(clean_text, &mut ws.feat);
+            extract_hash_ids_into(clean_text, self.s1.num_buckets, DEFAULT_MAX_HASHES, &mut ws.feat);
             self.s1.forward(&self.bundle, &ws.feat.hash_ids, &st_feats, &mut ws.s1, &mut ws.logits1);
             let l1 = ws.logits1.clone();
             if let Some(s2) = &self.s2 {
-                extract_var_byte_ids_into(text, s2.max_bytes, &mut ws.feat);
+                extract_var_byte_ids_into(clean_text, s2.max_bytes, &mut ws.feat);
                 let np = s2.forward(&self.bundle, &ws.feat.byte_ids, &st_feats, &mut ws.s2, &mut ws.logits2);
                 return (l1, Some(ws.logits2.clone()), np);
             }
