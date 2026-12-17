@@ -185,7 +185,7 @@ def _run_script(c: str) -> int:
 
 
 def normalize_homoglyphs(text: str) -> str:
-    """Bit-exact Python mirror of `rust/src/normalize.rs::normalize_homoglyphs_into`."""
+    """Bit-exact Python mirror of `crates/lect/src/normalize.rs::normalize_homoglyphs_into`."""
     if text.isascii():
         return text
 
@@ -315,7 +315,7 @@ def normalize_homoglyphs(text: str) -> str:
 def normalize_bytes_text(text: str) -> str:
     """Collapse single-character antspeak spacing (shared by Stage-1 and Stage-2).
 
-    Bit-exact mirror of `rust/src/normalize.rs::normalize_antspeak_into`:
+    Bit-exact mirror of `crates/lect/src/normalize.rs::normalize_antspeak_into`:
     - Fast O(1) skip when fewer than 3 ASCII spaces appear.
     - Triggers only when >=4 space-separated tokens exist AND >=65% (and >=4) of the first 48 tokens
       are single-character ASCII letters or non-ASCII characters (never mangles math/code like `1 + 2 = 3`).

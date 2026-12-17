@@ -1,0 +1,554 @@
+//! Fast, accurate, lightweight language identification across 122 native and romanized classes.
+//!
+//! `lect` runs a two-stage neural cascade in pure Rust with zero heavy ML runtime dependencies:
+//!
+//! - **Stage-1 (`HashLinear UINT4`, 28.2 MB)**: a 4-bit quantized `1M x 48` hashed n-gram linear
+//!   model with UTS #39 mixed-script homoglyph skeleton restoration and 50-dim Unicode structural
+//!   features. About 72.5% of clean prose exits directly here.
+//! - **Stage-2 (`FP16 ByteCNN`, 3.17 MB on disk)**: a 3-block dilated depthwise-separable UTF-8
+//!   byte 1D-CNN with a binary noise head, triggered only on short, ambiguous, or noisy inputs.
+//!
+//! On x86-64 CPUs with AVX2+FMA+F16C, `lect` dispatches to register-pinned 4-bit and
+//! saturation-free `u7 x i8` `VPMADDUBSW` microkernels at runtime; ARM64 and non-AVX2 CPUs
+//! fall back transparently to portable FP32 `matrixmultiply::sgemm`.
+//!
+//! # Quickstart
+//!
+//! Download the SHA-256 verified `.lect` model bundle once (see [`DEFAULT_BUNDLE_HF_URL`] or
+//! [`DEFAULT_BUNDLE_GITHUB_URL`]), then load it with zero-copy `mmap`:
+//!
+//! ```no_run
+//! use lect::{DetectOptions, Detector, Mode};
+//!
+//! let detector = Detector::from_file("lect_v04.lect")?;
+//!
+//! let res = detector.detect("ni zai gan ma ne, deng wo yi xia");
+//! assert_eq!(res.label, "zho_Latn");
+//! assert_eq!(res.iso639_1, Some("zh"));
+//! assert!(res.is_romanized);
+//!
+//! // Caller candidate restriction and fast Stage-1-only mode
+//! let opts = DetectOptions::default()
+//!     .with_mode(Mode::Fast)
+//!     .with_candidates(&["en", "fr", "de"]);
+//! let res = detector.detect_with("c'est bon", &opts);
+//! assert_eq!(res.iso639_1, Some("fr"));
+//! # Ok::<(), lect::Error>(())
+//! ```
+
+mod bundle;
+#[doc(hidden)]
+pub mod casefold;
+#[doc(hidden)]
+pub mod engine;
+#[doc(hidden)]
+pub mod features;
+pub mod labels;
+#[doc(hidden)]
+pub mod normalize;
+mod qgemm;
+mod simd;
+mod stage1;
+mod stage2;
+
+use std::fmt;
+use std::path::Path;
+
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
+
+pub use crate::engine::InferenceMode as Mode;
+pub use crate::labels::{
+    LabelResolver, is_noise_label, is_romanized_label, iso639_1_to_3, iso639_3_to_1, split_label,
+};
+
+use crate::engine::{IndexedDetection, LectEngine};
+
+/// Filename of the default two-stage cascade bundle (`lect_v04.lect`, 31.41 MB).
+pub const DEFAULT_BUNDLE_FILENAME: &str = "lect_v04.lect";
+/// Expected SHA-256 hex digest of [`DEFAULT_BUNDLE_FILENAME`].
+pub const DEFAULT_BUNDLE_SHA256: &str =
+    "f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966";
+/// Hugging Face download URL for [`DEFAULT_BUNDLE_FILENAME`].
+pub const DEFAULT_BUNDLE_HF_URL: &str =
+    "https://huggingface.co/LiJiaHua1024/lect/resolve/main/lect_v04.lect";
+/// GitHub Releases fallback download URL for [`DEFAULT_BUNDLE_FILENAME`].
+pub const DEFAULT_BUNDLE_GITHUB_URL: &str =
+    "https://github.com/LiJiaHua1024/lect/releases/download/v0.4.0/lect_v04.lect";
+
+/// Filename of the slim Stage-1-only fast bundle (`lect_v04_fast.lect`, 28.22 MB).
+pub const FAST_BUNDLE_FILENAME: &str = "lect_v04_fast.lect";
+/// Expected SHA-256 hex digest of [`FAST_BUNDLE_FILENAME`].
+pub const FAST_BUNDLE_SHA256: &str =
+    "1379b74ad517df6504946655b47bd6485c9cbca2d827e3e42ed0d9150712c621";
+/// Hugging Face download URL for [`FAST_BUNDLE_FILENAME`].
+pub const FAST_BUNDLE_HF_URL: &str =
+    "https://huggingface.co/LiJiaHua1024/lect/resolve/main/lect_v04_fast.lect";
+/// GitHub Releases fallback download URL for [`FAST_BUNDLE_FILENAME`].
+pub const FAST_BUNDLE_GITHUB_URL: &str =
+    "https://github.com/LiJiaHua1024/lect/releases/download/v0.4.0/lect_v04_fast.lect";
+
+/// Errors returned when loading a `.lect` model bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// Failed to open, memory-map, validate, or parse a `.lect` bundle.
+    Bundle(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Bundle(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A single ranked language candidate with calibrated probability.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    /// Canonical `lang_Script` label (e.g. `"eng_Latn"`, `"zho_Latn"`, `"zxx_Zxxx"`).
+    pub label: String,
+    /// Three-letter ISO 639-3 language code (e.g. `"eng"`, `"zho"`).
+    pub language: String,
+    /// Four-letter ISO 15924 script code (e.g. `"Latn"`, `"Hans"`, `"Cyrl"`).
+    pub script: String,
+    /// Two-letter ISO 639-1 code when one exists (e.g. `Some("en")`, `None` for noise/und).
+    pub iso639_1: Option<&'static str>,
+    /// Calibrated probability in `[0.0, 1.0]`.
+    pub prob: f32,
+    /// Whether this label is one of the 25 informal keyboard romanization classes.
+    pub is_romanized: bool,
+    /// Whether this label is a non-linguistic or undetermined abstention class.
+    pub is_noise: bool,
+}
+
+/// Language identification result returned by [`Detector`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detection {
+    /// Top predicted canonical `lang_Script` label.
+    pub label: String,
+    /// Three-letter ISO 639-3 language code of the top prediction.
+    pub language: String,
+    /// Four-letter ISO 15924 script code of the top prediction.
+    pub script: String,
+    /// Two-letter ISO 639-1 code of the top prediction when one exists.
+    pub iso639_1: Option<&'static str>,
+    /// Calibrated top-1 probability in `[0.0, 1.0]`.
+    pub prob: f32,
+    /// Whether the top prediction passes the model reliability threshold and is not noise.
+    pub is_reliable: bool,
+    /// Whether the top prediction is an informal keyboard romanization class.
+    pub is_romanized: bool,
+    /// Whether the top prediction is a non-linguistic or undetermined abstention class.
+    pub is_noise: bool,
+    /// Whether Stage-2 ByteCNN ran for this input.
+    pub used_stage2: bool,
+    /// Ranked top-k candidates (highest probability first).
+    pub top_k: Vec<Candidate>,
+}
+
+/// Optional inference parameters for [`Detector::detect_with`] and [`Detector::detect_batch_with`].
+#[derive(Debug, Clone)]
+pub struct DetectOptions<'a> {
+    /// Routing mode (defaults to [`Mode::Auto`]).
+    pub mode: Mode,
+    /// Number of ranked candidates to return in [`Detection::top_k`] (defaults to `5`).
+    pub top_k: usize,
+    /// Optional caller candidate subset (accepts ISO 639-1, ISO 639-3, BCP-47, canonical labels, or aliases).
+    pub candidates: Option<&'a [&'a str]>,
+    /// Optional Bayesian prior weights (`(key, positive_weight)` pairs).
+    pub priors: Option<&'a [(&'a str, f32)]>,
+}
+
+impl Default for DetectOptions<'_> {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Auto,
+            top_k: 5,
+            candidates: None,
+            priors: None,
+        }
+    }
+}
+
+impl<'a> DetectOptions<'a> {
+    /// Set the inference routing mode.
+    pub fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set the number of ranked candidates returned in [`Detection::top_k`].
+    pub fn with_top_k(mut self, top_k: usize) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    /// Restrict classification to the given candidate codes or aliases.
+    pub fn with_candidates(mut self, candidates: &'a [&'a str]) -> Self {
+        self.candidates = Some(candidates);
+        self
+    }
+
+    /// Apply Bayesian caller prior weights (`(code_or_alias, positive_weight)`).
+    pub fn with_priors(mut self, priors: &'a [(&'a str, f32)]) -> Self {
+        self.priors = Some(priors);
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LabelMeta {
+    label: String,
+    language: String,
+    script: String,
+    iso639_1: Option<&'static str>,
+    is_romanized: bool,
+    is_noise: bool,
+}
+
+impl LabelMeta {
+    fn from_label(label: &str) -> Self {
+        let (lang, script) = split_label(label);
+        Self {
+            label: label.to_owned(),
+            language: lang.to_owned(),
+            script: script.to_owned(),
+            iso639_1: iso639_3_to_1(lang),
+            is_romanized: is_romanized_label(label),
+            is_noise: is_noise_label(label),
+        }
+    }
+}
+
+/// Thread-safe (`Send + Sync`) two-stage neural language detector backed by a `.lect` bundle.
+pub struct Detector {
+    engine: LectEngine,
+    meta: Vec<LabelMeta>,
+    resolver: LabelResolver,
+}
+
+impl Detector {
+    /// Load a `.lect` model bundle from disk using zero-copy `mmap`.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let engine = LectEngine::open(path.as_ref()).map_err(Error::Bundle)?;
+        Ok(Self::from_engine(engine))
+    }
+
+    /// Load a `.lect` model bundle from an in-memory byte slice.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let engine = LectEngine::from_bytes(bytes).map_err(Error::Bundle)?;
+        Ok(Self::from_engine(engine))
+    }
+
+    fn from_engine(engine: LectEngine) -> Self {
+        let meta = engine
+            .labels()
+            .iter()
+            .map(|lbl| LabelMeta::from_label(lbl))
+            .collect();
+        let resolver = LabelResolver::new(engine.labels());
+        Self {
+            engine,
+            meta,
+            resolver,
+        }
+    }
+
+    /// Detect the language of `text` using default options ([`Mode::Auto`], `top_k = 5`).
+    pub fn detect(&self, text: &str) -> Detection {
+        let res = self.engine.detect_indexed(text, Mode::Auto, 5, None, None);
+        self.materialize(res)
+    }
+
+    /// Detect the language of `text` with custom routing, candidate filtering, or priors.
+    pub fn detect_with(&self, text: &str, opts: &DetectOptions<'_>) -> Detection {
+        let cand_idx = opts
+            .candidates
+            .map(|cs| self.resolver.resolve_candidate_indices(cs));
+        let prior_pairs = opts
+            .priors
+            .map(|ps| self.resolver.resolve_prior_log_weights(ps));
+        let res = self.engine.detect_indexed(
+            text,
+            opts.mode,
+            opts.top_k,
+            cand_idx.as_deref(),
+            prior_pairs.as_deref(),
+        );
+        self.materialize(res)
+    }
+
+    /// Return the top `k` ranked candidates for `text` using [`Mode::Auto`].
+    pub fn detect_top_k(&self, text: &str, k: usize) -> Vec<Candidate> {
+        let opts = DetectOptions::default().with_top_k(k);
+        self.detect_with(text, &opts).top_k
+    }
+
+    /// Detect languages for a batch of texts using default options.
+    ///
+    /// When the `rayon` feature is enabled (default), large batches execute in parallel across CPU cores.
+    pub fn detect_batch<S: AsRef<str> + Sync>(&self, texts: &[S]) -> Vec<Detection> {
+        self.detect_batch_with(texts, &DetectOptions::default())
+    }
+
+    /// Detect languages for a batch of texts with custom options.
+    pub fn detect_batch_with<S: AsRef<str> + Sync>(
+        &self,
+        texts: &[S],
+        opts: &DetectOptions<'_>,
+    ) -> Vec<Detection> {
+        if texts.is_empty() {
+            return Vec::new();
+        }
+        let cand_idx = opts
+            .candidates
+            .map(|cs| self.resolver.resolve_candidate_indices(cs));
+        let prior_pairs = opts
+            .priors
+            .map(|ps| self.resolver.resolve_prior_log_weights(ps));
+        let cand_ref = cand_idx.as_deref();
+        let prior_ref = prior_pairs.as_deref();
+
+        #[cfg(feature = "rayon")]
+        {
+            let use_parallel =
+                texts.len() >= 64 || (opts.mode != Mode::Fast && texts.len() >= 16);
+            if use_parallel {
+                return texts
+                    .par_iter()
+                    .map(|t| {
+                        let res = self.engine.detect_indexed(
+                            t.as_ref(),
+                            opts.mode,
+                            opts.top_k,
+                            cand_ref,
+                            prior_ref,
+                        );
+                        self.materialize(res)
+                    })
+                    .collect();
+            }
+        }
+
+        texts
+            .iter()
+            .map(|t| {
+                let res = self.engine.detect_indexed(
+                    t.as_ref(),
+                    opts.mode,
+                    opts.top_k,
+                    cand_ref,
+                    prior_ref,
+                );
+                self.materialize(res)
+            })
+            .collect()
+    }
+
+    /// Return all canonical labels supported by the loaded model bundle.
+    pub fn labels(&self) -> &[String] {
+        self.engine.labels()
+    }
+
+    /// Return the model name embedded in the bundle header.
+    pub fn model_name(&self) -> &str {
+        self.engine.model_name()
+    }
+
+    /// Return `true` if the loaded bundle includes the Stage-2 ByteCNN refiner.
+    pub fn has_stage2(&self) -> bool {
+        self.engine.has_stage2()
+    }
+
+    /// Total inference calls processed by this detector instance.
+    pub fn total_calls(&self) -> u64 {
+        self.engine.total_calls()
+    }
+
+    /// Inference calls that escalated to Stage-2.
+    pub fn stage2_calls(&self) -> u64 {
+        self.engine.stage2_calls()
+    }
+
+    /// Access the alias/BCP-47 label resolver built for this model's label table.
+    pub fn resolver(&self) -> &LabelResolver {
+        &self.resolver
+    }
+
+    #[doc(hidden)]
+    pub fn engine(&self) -> &LectEngine {
+        &self.engine
+    }
+
+    fn materialize(&self, res: IndexedDetection) -> Detection {
+        let best = &self.meta[res.best_idx as usize];
+        let top_k = res
+            .top_k_slice()
+            .iter()
+            .map(|&(idx, p)| {
+                let m = &self.meta[idx as usize];
+                Candidate {
+                    label: m.label.clone(),
+                    language: m.language.clone(),
+                    script: m.script.clone(),
+                    iso639_1: m.iso639_1,
+                    prob: p,
+                    is_romanized: m.is_romanized,
+                    is_noise: m.is_noise,
+                }
+            })
+            .collect();
+        Detection {
+            label: best.label.clone(),
+            language: best.language.clone(),
+            script: best.script.clone(),
+            iso639_1: best.iso639_1,
+            prob: res.prob,
+            is_reliable: res.is_reliable,
+            is_romanized: best.is_romanized,
+            is_noise: best.is_noise,
+            used_stage2: res.used_stage2,
+            top_k,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn detector_is_send_and_sync() {
+        assert_send_sync::<Detector>();
+    }
+
+    #[test]
+    fn label_helpers_and_iso_roundtrip() {
+        assert_eq!(split_label("zho_Latn"), ("zho", "Latn"));
+        assert_eq!(split_label("plain"), ("plain", "Zyyy"));
+        assert!(is_noise_label("zxx_Zxxx"));
+        assert!(is_noise_label("und_Zyyy"));
+        assert!(!is_noise_label("eng_Latn"));
+        assert!(is_romanized_label("zho_Latn"));
+        assert!(is_romanized_label("hin_Latn"));
+        assert!(!is_romanized_label("eng_Latn"));
+        assert_eq!(iso639_3_to_1("eng"), Some("en"));
+        assert_eq!(iso639_3_to_1("zho"), Some("zh"));
+        assert_eq!(iso639_3_to_1("nob"), Some("nb"));
+        assert_eq!(iso639_3_to_1("zxx"), None);
+        assert_eq!(iso639_1_to_3("en"), Some("eng"));
+        assert_eq!(iso639_1_to_3("zh"), Some("zho"));
+        assert_eq!(iso639_1_to_3("ja"), Some("jpn"));
+    }
+
+    #[test]
+    fn resolver_handles_bcp47_and_friendly_aliases() {
+        let supported: Vec<String> = [
+            "eng_Latn", "fra_Latn", "deu_Latn", "zho_Hans", "zho_Hant", "yue_Hant", "zho_Latn",
+            "jpn_Jpan", "jpn_Latn", "nob_Latn", "nno_Latn", "tgl_Latn", "zxx_Zxxx",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let r = LabelResolver::new(&supported);
+        assert_eq!(r.resolve_one("en"), vec!["eng_Latn"]);
+        assert_eq!(r.resolve_one("ja"), vec!["jpn_Jpan"]);
+        assert_eq!(r.resolve_one("romaji"), vec!["jpn_Latn"]);
+        assert_eq!(r.resolve_one("pinyin"), vec!["zho_Latn"]);
+        assert_eq!(r.resolve_one("zh-HK"), vec!["zho_Hant", "yue_Hant"]);
+        assert_eq!(r.resolve_one("no"), vec!["nob_Latn", "nno_Latn"]);
+        assert_eq!(r.resolve_one("fil"), vec!["tgl_Latn"]);
+
+        let cands = r.resolve_candidate_indices(&["en", "fr", "en"]);
+        assert_eq!(cands.len(), 2);
+
+        let priors = r.resolve_prior_log_weights(&[("no", 1.0)]);
+        assert_eq!(priors.len(), 2);
+        assert!((priors[0].1 - 0.5f32.ln()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mode_from_str_and_invalid_bundle_errors() {
+        assert_eq!("auto".parse::<Mode>().unwrap(), Mode::Auto);
+        assert_eq!("fast".parse::<Mode>().unwrap(), Mode::Fast);
+        assert_eq!("accurate".parse::<Mode>().unwrap(), Mode::Accurate);
+        assert_eq!("stage2".parse::<Mode>().unwrap(), Mode::Stage2Only);
+        assert!("bogus".parse::<Mode>().is_err());
+
+        assert!(Detector::from_bytes(b"short").is_err());
+        assert!(Detector::from_bytes(b"NOTLECT1234567890").is_err());
+        assert!(Detector::from_file("definitely_missing_lect_bundle.lect").is_err());
+    }
+
+    fn find_local_bundle() -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(p) = std::env::var("LECT_MODEL_PATH") {
+            candidates.push(PathBuf::from(p));
+        }
+        candidates.push(PathBuf::from("models/lect_v04.lect"));
+        candidates.push(PathBuf::from("../../models/lect_v04.lect"));
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            candidates.push(PathBuf::from(home).join(".cache/lect/lect_v04.lect"));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    #[test]
+    fn live_inference_when_local_bundle_exists() {
+        let Some(path) = find_local_bundle() else {
+            return;
+        };
+        let det = Detector::from_file(&path).expect("load local bundle");
+        assert!(det.has_stage2());
+        assert_eq!(det.labels().len(), 122);
+
+        let r1 = det.detect("Hold on, I will be right back.");
+        assert_eq!(r1.iso639_1, Some("en"));
+        assert!(r1.is_reliable);
+        assert!(!r1.is_noise);
+
+        let r2 = det.detect("ni zai gan ma ne, deng wo yi xia");
+        assert_eq!(r2.label, "zho_Latn");
+        assert_eq!(r2.iso639_1, Some("zh"));
+        assert!(r2.is_romanized);
+
+        let r3 = det.detect("SELECT user_id, COUNT(*) FROM events WHERE status = 200;");
+        assert!(r3.is_noise);
+        assert!(!r3.is_reliable);
+
+        let r4 = det.detect("th\u{0456}s \u{0456}s \u{0430} t\u{0435}st of mixed homoglyphs");
+        assert_eq!(r4.iso639_1, Some("en"));
+
+        let opts = DetectOptions::default()
+            .with_mode(Mode::Fast)
+            .with_candidates(&["en", "fr", "de"]);
+        let r5 = det.detect_with("c'est bon", &opts);
+        assert_eq!(r5.iso639_1, Some("fr"));
+        assert!(!r5.used_stage2);
+
+        let batch = det.detect_batch(&[
+            "hello world",
+            "ni zai gan ma ne",
+            "chotto matte kudasai",
+            "31.05",
+        ]);
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[0].iso639_1, Some("en"));
+        assert_eq!(batch[1].iso639_1, Some("zh"));
+        assert_eq!(batch[2].iso639_1, Some("ja"));
+        assert!(batch[3].is_noise);
+
+        // Verify from_bytes matches from_file
+        let raw = std::fs::read(&path).expect("read bundle bytes");
+        let det_mem = Detector::from_bytes(&raw).expect("load bundle from bytes");
+        let m1 = det_mem.detect("ni zai gan ma ne, deng wo yi xia");
+        assert_eq!(m1.label, r2.label);
+        assert!((m1.prob - r2.prob).abs() < 1e-6);
+    }
+}

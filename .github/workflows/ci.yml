@@ -18,7 +18,15 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rust unit tests (default and no-default-features)
+        run: |
+          cargo test -p lect
+          cargo test -p lect --no-default-features
+      - name: Rustdoc check
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p lect --no-deps
 
   python-test:
     strategy:

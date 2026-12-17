@@ -1,0 +1,25 @@
+[package]
+name = "lect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+documentation = "https://docs.rs/lect"
+readme = "README.md"
+description = "Fast, accurate, lightweight language identification across 122 native and romanized classes."
+keywords = ["language-detection", "lid", "nlp", "romanization", "simd"]
+categories = ["text-processing", "internationalization"]
+
+[features]
+default = ["rayon"]
+rayon = ["dep:rayon"]
+
+[dependencies]
+matrixmultiply = "0.3"
+memmap2 = "0.9"
+rayon = { version = "1.10", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

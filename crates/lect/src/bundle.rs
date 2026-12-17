@@ -69,8 +69,34 @@ pub struct BundleHeader {
     pub tensors: HashMap<String, TensorDesc>,
 }
 
+enum BundleStorage {
+    Mmap(Mmap),
+    Owned { words: Vec<u64>, len: usize },
+}
+
+impl BundleStorage {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            BundleStorage::Mmap(m) => m.as_ref(),
+            BundleStorage::Owned { words, len } => {
+                // Safety: `words` has capacity >= ceil(len / 8) u64s, initialized to zero.
+                unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, *len) }
+            }
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            BundleStorage::Mmap(m) => m.as_ptr(),
+            BundleStorage::Owned { words, .. } => words.as_ptr() as *const u8,
+        }
+    }
+}
+
 pub struct LectBundle {
-    mmap: Mmap,
+    storage: BundleStorage,
     data_start: usize,
     pub header: BundleHeader,
 }
@@ -88,26 +114,47 @@ impl LectBundle {
         let mmap = unsafe {
             Mmap::map(&file).map_err(|e| format!("Failed to mmap {}: {e}", path.display()))?
         };
-        if mmap.len() < 12 {
+        Self::from_storage(BundleStorage::Mmap(mmap))
+    }
+
+    /// Load a `.lect` bundle from in-memory bytes (copied into an 8-byte-aligned buffer).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut words = vec![0u64; bytes.len().div_ceil(8)];
+        if !bytes.is_empty() {
+            // Safety: `words` owns at least `bytes.len()` writable bytes.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, bytes.len())
+            };
+            dst.copy_from_slice(bytes);
+        }
+        Self::from_storage(BundleStorage::Owned {
+            words,
+            len: bytes.len(),
+        })
+    }
+
+    fn from_storage(storage: BundleStorage) -> Result<Self, String> {
+        let raw = storage.as_slice();
+        if raw.len() < 12 {
             return Err("Bundle file truncated (< 12 bytes)".to_string());
         }
-        if &mmap[0..8] != MAGIC {
+        if &raw[0..8] != MAGIC {
             return Err("Invalid .lect magic header (expected LECT0001)".to_string());
         }
-        let hdr_len = u32::from_le_bytes([mmap[8], mmap[9], mmap[10], mmap[11]]) as usize;
+        let hdr_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
         let hdr_end = 12usize
             .checked_add(hdr_len)
             .ok_or("Header length overflow")?;
-        if hdr_end > mmap.len() {
+        if hdr_end > raw.len() {
             return Err("Bundle header extends past EOF".to_string());
         }
-        let header: BundleHeader = serde_json::from_slice(&mmap[12..hdr_end])
+        let header: BundleHeader = serde_json::from_slice(&raw[12..hdr_end])
             .map_err(|e| format!("Invalid bundle header JSON: {e}"))?;
         let data_start = (hdr_end + ALIGN - 1) & !(ALIGN - 1);
-        if data_start > mmap.len() {
+        if data_start > raw.len() {
             return Err("Bundle data section starts past EOF".to_string());
         }
-        // Validate every tensor slice fits inside mmap and meets alignment
+        // Validate every tensor slice fits inside buffer and meets alignment
         for (name, td) in &header.tensors {
             let start = data_start
                 .checked_add(td.offset)
@@ -115,8 +162,8 @@ impl LectBundle {
             let end = start
                 .checked_add(td.nbytes)
                 .ok_or_else(|| format!("Size overflow for tensor {name}"))?;
-            if end > mmap.len() {
-                return Err(format!("Tensor {name} extends past EOF ({end} > {})", mmap.len()));
+            if end > raw.len() {
+                return Err(format!("Tensor {name} extends past EOF ({end} > {})", raw.len()));
             }
             if td.dtype == "f32" && (start % 4 != 0 || td.nbytes % 4 != 0) {
                 return Err(format!("Tensor {name} is not 4-byte aligned"));
@@ -126,7 +173,7 @@ impl LectBundle {
             }
         }
         Ok(Self {
-            mmap,
+            storage,
             data_start,
             header,
         })
@@ -155,25 +202,40 @@ impl LectBundle {
 
     #[inline]
     pub fn slice_i8(&self, sp: TensorSpan) -> &[i8] {
-        // Safety: validated at open() + span()
-        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().add(sp.byte_start) as *const i8, sp.elem_len) }
+        // Safety: validated at open()/from_bytes() + span()
+        unsafe {
+            std::slice::from_raw_parts(
+                self.storage.as_ptr().add(sp.byte_start) as *const i8,
+                sp.elem_len,
+            )
+        }
     }
 
     #[inline]
     pub fn slice_u8(&self, sp: TensorSpan) -> &[u8] {
-        // Safety: validated at open() + span()
-        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().add(sp.byte_start), sp.elem_len) }
+        // Safety: validated at open()/from_bytes() + span()
+        unsafe { std::slice::from_raw_parts(self.storage.as_ptr().add(sp.byte_start), sp.elem_len) }
     }
 
     #[inline]
     pub fn slice_f16(&self, sp: TensorSpan) -> &[u16] {
-        // Safety: validated 2-byte alignment & bounds at open() + span()
-        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().add(sp.byte_start) as *const u16, sp.elem_len) }
+        // Safety: validated 2-byte alignment & bounds at open()/from_bytes() + span()
+        unsafe {
+            std::slice::from_raw_parts(
+                self.storage.as_ptr().add(sp.byte_start) as *const u16,
+                sp.elem_len,
+            )
+        }
     }
 
     #[inline]
     pub fn slice_f32(&self, sp: TensorSpan) -> &[f32] {
-        // Safety: validated 4-byte alignment & bounds at open() + span()
-        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().add(sp.byte_start) as *const f32, sp.elem_len) }
+        // Safety: validated 4-byte alignment & bounds at open()/from_bytes() + span()
+        unsafe {
+            std::slice::from_raw_parts(
+                self.storage.as_ptr().add(sp.byte_start) as *const f32,
+                sp.elem_len,
+            )
+        }
     }
 }

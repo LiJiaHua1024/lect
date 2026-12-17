@@ -1,22 +1,15 @@
-[package]
-name = "lect-core"
+[workspace]
+members = ["crates/lect", "crates/lect-py"]
+resolver = "3"
+
+[workspace.package]
 version = "0.4.1"
 edition = "2024"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-description = "Zero-dependency native Rust inference engine for lect language identification."
-
-[lib]
-name = "_core"
-path = "rust/src/lib.rs"
-crate-type = ["cdylib"]
-
-[dependencies]
-matrixmultiply = "0.3"
-memmap2 = "0.9"
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
-rayon = "1.10"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+repository = "https://github.com/LiJiaHua1024/lect"
+homepage = "https://github.com/LiJiaHua1024/lect"
+authors = ["LiJiaHua1024 <minecraft_benli@163.com>"]
 
 [profile.release]
 opt-level = 3

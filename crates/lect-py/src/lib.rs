@@ -1,180 +1,21 @@
 //! PyO3 Python bindings for `lect._core`.
 
-mod bundle;
-mod casefold;
-mod engine;
-mod features;
-mod normalize;
-mod qgemm;
-mod simd;
-mod stage1;
-mod stage2;
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use lect::engine::{IndexedDetection, InferenceMode, LectEngine};
+use lect::labels::{is_noise_label, is_romanized_label, iso639_3_to_1, split_label};
+use lect::{casefold, features, normalize};
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple, PyType};
 use rayon::prelude::*;
 
-use crate::engine::{IndexedDetection, InferenceMode, LectEngine};
-
 fn parse_mode(mode: &str) -> PyResult<InferenceMode> {
-    match mode {
-        "auto" | "cascade" => Ok(InferenceMode::Auto),
-        "fast" | "stage1" => Ok(InferenceMode::Fast),
-        "accurate" | "ensemble" => Ok(InferenceMode::Accurate),
-        "stage2" => Ok(InferenceMode::Stage2Only),
-        other => Err(PyValueError::new_err(format!(
-            "Invalid mode '{other}': expected 'auto', 'fast', 'accurate', or 'stage2'"
-        ))),
-    }
-}
-
-#[inline]
-fn split_label_str(label: &str) -> (&str, &str) {
-    if let Some((lang, script)) = label.split_once('_') {
-        (lang, script)
-    } else {
-        (label, "Zyyy")
-    }
-}
-
-#[inline]
-fn is_noise_label(label: &str) -> bool {
-    matches!(label, "zxx_Zxxx" | "und_Zyyy")
-}
-
-#[inline]
-fn is_romanized_label(label: &str) -> bool {
-    matches!(
-        label,
-        "ara_Latn"
-            | "asm_Latn"
-            | "ben_Latn"
-            | "bul_Latn"
-            | "ell_Latn"
-            | "fas_Latn"
-            | "guj_Latn"
-            | "hin_Latn"
-            | "jpn_Latn"
-            | "kan_Latn"
-            | "kor_Latn"
-            | "mal_Latn"
-            | "mar_Latn"
-            | "mkd_Latn"
-            | "nep_Latn"
-            | "ori_Latn"
-            | "pan_Latn"
-            | "rus_Latn"
-            | "sin_Latn"
-            | "tam_Latn"
-            | "tel_Latn"
-            | "tha_Latn"
-            | "ukr_Latn"
-            | "urd_Latn"
-            | "zho_Latn"
-    )
-}
-
-#[inline]
-fn iso639_3_to_1(lang: &str) -> Option<&'static str> {
-    match lang {
-        "afr" => Some("af"),
-        "amh" => Some("am"),
-        "ara" => Some("ar"),
-        "asm" => Some("as"),
-        "aze" => Some("az"),
-        "bel" => Some("be"),
-        "ben" => Some("bn"),
-        "bos" => Some("bs"),
-        "bul" => Some("bg"),
-        "cat" => Some("ca"),
-        "ces" => Some("cs"),
-        "cym" => Some("cy"),
-        "dan" => Some("da"),
-        "deu" => Some("de"),
-        "ell" => Some("el"),
-        "eng" => Some("en"),
-        "epo" => Some("eo"),
-        "est" => Some("et"),
-        "eus" => Some("eu"),
-        "fas" => Some("fa"),
-        "fin" => Some("fi"),
-        "fra" => Some("fr"),
-        "gle" => Some("ga"),
-        "glg" => Some("gl"),
-        "guj" => Some("gu"),
-        "hau" => Some("ha"),
-        "heb" => Some("he"),
-        "hin" => Some("hi"),
-        "hrv" => Some("hr"),
-        "hun" => Some("hu"),
-        "hye" => Some("hy"),
-        "ind" => Some("id"),
-        "isl" => Some("is"),
-        "ita" => Some("it"),
-        "jpn" => Some("ja"),
-        "kan" => Some("kn"),
-        "kat" => Some("ka"),
-        "kaz" => Some("kk"),
-        "khm" => Some("km"),
-        "kor" => Some("ko"),
-        "kur" => Some("ku"),
-        "lao" => Some("lo"),
-        "lat" => Some("la"),
-        "lav" => Some("lv"),
-        "lit" => Some("lt"),
-        "lug" => Some("lg"),
-        "mal" => Some("ml"),
-        "mar" => Some("mr"),
-        "mkd" => Some("mk"),
-        "mlt" => Some("mt"),
-        "mon" => Some("mn"),
-        "mri" => Some("mi"),
-        "msa" => Some("ms"),
-        "mya" => Some("my"),
-        "nep" => Some("ne"),
-        "nld" => Some("nl"),
-        "nno" => Some("nn"),
-        "nob" => Some("nb"),
-        "nya" => Some("ny"),
-        "ori" => Some("or"),
-        "pan" => Some("pa"),
-        "pol" => Some("pl"),
-        "por" => Some("pt"),
-        "ron" => Some("ro"),
-        "rus" => Some("ru"),
-        "sin" => Some("si"),
-        "slk" => Some("sk"),
-        "slv" => Some("sl"),
-        "sna" => Some("sn"),
-        "som" => Some("so"),
-        "sot" => Some("st"),
-        "spa" => Some("es"),
-        "sqi" => Some("sq"),
-        "srp" => Some("sr"),
-        "swa" => Some("sw"),
-        "swe" => Some("sv"),
-        "tam" => Some("ta"),
-        "tel" => Some("te"),
-        "tgl" => Some("tl"),
-        "tha" => Some("th"),
-        "tsn" => Some("tn"),
-        "tur" => Some("tr"),
-        "ukr" => Some("uk"),
-        "urd" => Some("ur"),
-        "uzb" => Some("uz"),
-        "vie" => Some("vi"),
-        "xho" => Some("xh"),
-        "yor" => Some("yo"),
-        "zho" => Some("zh"),
-        "zul" => Some("zu"),
-        _ => None,
-    }
+    mode.parse::<InferenceMode>()
+        .map_err(PyValueError::new_err)
 }
 
 /// Pre-interned Python metadata for one canonical label (built once at `NativeEngine::new`).
@@ -193,7 +34,7 @@ struct PyLabelMeta {
 
 impl PyLabelMeta {
     fn from_label(py: Python<'_>, label: &str) -> Self {
-        let (lang, script) = split_label_str(label);
+        let (lang, script) = split_label(label);
         let iso1 = iso639_3_to_1(lang);
         Self {
             py_label: PyString::intern(py, label).unbind(),
@@ -313,7 +154,7 @@ impl Candidate {
 
     #[classmethod]
     fn from_raw(_cls: &Bound<'_, PyType>, label: String, prob: f64) -> Self {
-        let (lang, script) = split_label_str(&label);
+        let (lang, script) = split_label(&label);
         let iso1 = iso639_3_to_1(lang).map(str::to_owned);
         let is_rom = is_romanized_label(&label);
         Self {
@@ -556,14 +397,14 @@ impl Detection {
         raw: (String, f64, bool, bool, Vec<(String, f64)>),
     ) -> Self {
         let (label, prob, is_reliable, used_stage2, top_raw) = raw;
-        let (lang, script) = split_label_str(&label);
+        let (lang, script) = split_label(&label);
         let iso1 = iso639_3_to_1(lang).map(str::to_owned);
         let is_rom = is_romanized_label(&label);
         let is_n = is_noise_label(&label);
         let top_k: Vec<Candidate> = top_raw
             .into_iter()
             .map(|(lbl, p)| {
-                let (cl, cs) = split_label_str(&lbl);
+                let (cl, cs) = split_label(&lbl);
                 let ci = iso639_3_to_1(cl).map(str::to_owned);
                 let cr = is_romanized_label(&lbl);
                 Candidate {

@@ -32,16 +32,33 @@ thread_local! {
     static TLS_WS: RefCell<ThreadWorkspace> = RefCell::new(ThreadWorkspace::default());
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum InferenceMode {
     /// Two-stage orthogonal cascade (Stage-1 early exit + Stage-2 refiner on hard/short/noisy inputs).
+    #[default]
     Auto,
-    /// Stage-1 INT8 only (~10-25 us P50, zero CNN overhead).
+    /// Stage-1 only (~3.8-12 us P50, zero CNN overhead).
     Fast,
     /// Always run both Stage-1 and Stage-2 ensemble + noise head.
     Accurate,
     /// Stage-2 ByteCNN only (diagnostic / ablation mode).
     Stage2Only,
+}
+
+impl std::str::FromStr for InferenceMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" | "cascade" => Ok(Self::Auto),
+            "fast" | "stage1" => Ok(Self::Fast),
+            "accurate" | "ensemble" => Ok(Self::Accurate),
+            "stage2" => Ok(Self::Stage2Only),
+            other => Err(format!(
+                "Invalid mode '{other}': expected 'auto', 'fast', 'accurate', or 'stage2'"
+            )),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -128,6 +145,15 @@ pub struct LectEngine {
 impl LectEngine {
     pub fn open(path: &Path) -> Result<Self, String> {
         let bundle = LectBundle::open(path)?;
+        Self::from_bundle(bundle)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let bundle = LectBundle::from_bytes(bytes)?;
+        Self::from_bundle(bundle)
+    }
+
+    fn from_bundle(bundle: LectBundle) -> Result<Self, String> {
         let s1 = Stage1Spans::resolve(&bundle)?;
         let s2 = Stage2Spans::resolve(&bundle)?;
 

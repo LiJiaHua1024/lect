@@ -90,7 +90,7 @@ impl Stage1Spans {
         let (emb_q, emb_quant) = match emb_dtype {
             "i8" => (bundle.span("s1.emb_q", "i8")?, EmbQuant::Int8),
             "u4" => {
-                if !h.stage1.embed_dim.is_multiple_of(16) {
+                if h.stage1.embed_dim % 16 != 0 {
                     return Err(format!(
                         "u4 stage1 embedding requires embed_dim divisible by 16, got {}",
                         h.stage1.embed_dim
