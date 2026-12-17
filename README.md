@@ -3,12 +3,14 @@
 Fast, accurate, lightweight language identification — from formal prose to every dia**lect**, socio**lect**, and idio**lect** others neg**lect**.
 
 [![PyPI](https://img.shields.io/pypi/v/lect)](https://pypi.org/project/lect/)
+[![crates.io](https://img.shields.io/crates/v/lect)](https://crates.io/crates/lect)
+[![docs.rs](https://img.shields.io/docsrs/lect)](https://docs.rs/lect)
 [![Python](https://img.shields.io/pypi/pyversions/lect)](https://pypi.org/project/lect/)
 [![CI](https://github.com/LiJiaHua1024/lect/actions/workflows/ci.yml/badge.svg)](https://github.com/LiJiaHua1024/lect/actions/workflows/ci.yml)
 [![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Models-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/LiJiaHua1024/lect)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
 
-`lect` is a language identification library for Python backed by a native Rust inference core (`PyO3`, `memmap2`, `rayon`). It has zero Python runtime dependencies (no PyTorch, ONNX Runtime, or NumPy) and covers long formal prose, short chat messages, code/noise abstention, mixed-script homoglyph normalization, and 25 informal keyboard romanizations (toneless pinyin, romaji, Hinglish, Arabizi, Cyrillic-to-Latin, and more).
+`lect` is a language identification library for Python and Rust (`crates/lect` pure-Rust core + `crates/lect-py` `PyO3` bindings). It has zero Python runtime dependencies (no PyTorch, ONNX Runtime, or NumPy) and covers long formal prose, short chat messages, code/noise abstention, mixed-script homoglyph normalization, and 25 informal keyboard romanizations (toneless pinyin, romaji, Hinglish, Arabizi, Cyrillic-to-Latin, and more).
 
 ## Overview & Architecture
 
@@ -36,9 +38,13 @@ Existing open-source LID libraries generally split into two groups:
 ## Installation
 
 ```bash
+# Python
 pip install lect
 # or with uv
 uv add lect
+
+# Rust (pure-Rust crate on crates.io, no Python required)
+cargo add lect
 ```
 
 On first use, `lect` automatically downloads the SHA-256 verified `lect_v04.lect` bundle (31.41 MB) into `~/.cache/lect/` from Hugging Face, with automatic fallback to GitHub Releases. For Docker images or offline environments:
@@ -102,6 +108,25 @@ cat messages.txt | lect --mode fast
 lect info
 lect languages
 ```
+
+### Rust API
+
+```rust
+use lect::{DetectOptions, Detector, Mode};
+
+let detector = Detector::from_file("lect_v04.lect")?;
+let res = detector.detect("ni zai gan ma ne, deng wo yi xia");
+assert_eq!(res.label, "zho_Latn");
+assert!(res.is_romanized);
+
+let opts = DetectOptions::default()
+    .with_mode(Mode::Fast)
+    .with_candidates(&["en", "fr", "de"]);
+let res = detector.detect_with("c'est bon", &opts);
+assert_eq!(res.iso639_1, Some("fr"));
+```
+
+See [crates/lect/README.md](crates/lect/README.md) and [docs.rs/lect](https://docs.rs/lect) for Rust bundle URLs, SHA-256 digests, `from_bytes`, and feature flags (`default = ["rayon"]`).
 
 ## Supported Taxonomy (122 Classes)
 
