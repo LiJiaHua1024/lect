@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -143,6 +144,7 @@ pub struct LectEngine {
 }
 
 impl LectEngine {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<Self, String> {
         let bundle = LectBundle::open(path)?;
         Self::from_bundle(bundle)

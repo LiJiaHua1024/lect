@@ -52,6 +52,7 @@ mod stage1;
 mod stage2;
 
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 #[cfg(feature = "rayon")]
@@ -232,6 +233,7 @@ pub struct Detector {
 
 impl Detector {
     /// Load a `.lect` model bundle from disk using zero-copy `mmap`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         let engine = LectEngine::open(path.as_ref()).map_err(Error::Bundle)?;
         Ok(Self::from_engine(engine))

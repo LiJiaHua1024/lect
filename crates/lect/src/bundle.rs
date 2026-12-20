@@ -1,9 +1,12 @@
 //! Zero-copy `memmap2` loader for `LECT0001` binary model bundles.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
 use serde::Deserialize;
 
@@ -70,6 +73,7 @@ pub struct BundleHeader {
 }
 
 enum BundleStorage {
+    #[cfg(not(target_arch = "wasm32"))]
     Mmap(Mmap),
     Owned { words: Vec<u64>, len: usize },
 }
@@ -78,6 +82,7 @@ impl BundleStorage {
     #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             BundleStorage::Mmap(m) => m.as_ref(),
             BundleStorage::Owned { words, len } => {
                 // Safety: `words` has capacity >= ceil(len / 8) u64s, initialized to zero.
@@ -89,6 +94,7 @@ impl BundleStorage {
     #[inline]
     fn as_ptr(&self) -> *const u8 {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             BundleStorage::Mmap(m) => m.as_ptr(),
             BundleStorage::Owned { words, .. } => words.as_ptr() as *const u8,
         }
@@ -108,6 +114,7 @@ pub struct TensorSpan {
 }
 
 impl LectBundle {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
         // Safety: model file is immutable during inference; validated via magic/header/bounds checks.

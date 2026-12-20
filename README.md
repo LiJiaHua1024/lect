@@ -8,9 +8,10 @@ Fast, accurate, lightweight language identification — from formal prose to eve
 [![Python](https://img.shields.io/pypi/pyversions/lect)](https://pypi.org/project/lect/)
 [![CI](https://github.com/LiJiaHua1024/lect/actions/workflows/ci.yml/badge.svg)](https://github.com/LiJiaHua1024/lect/actions/workflows/ci.yml)
 [![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Models-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/LiJiaHua1024/lect)
+[![Live Demo](https://img.shields.io/badge/Hugging%20Face-Live%20Demo-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/spaces/LiJiaHua1024/lect)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
 
-`lect` is a language identification library for Python and Rust (`crates/lect` pure-Rust core + `crates/lect-py` `PyO3` bindings). It has zero Python runtime dependencies (no PyTorch, ONNX Runtime, or NumPy) and covers long formal prose, short chat messages, code/noise abstention, mixed-script homoglyph normalization, and 25 informal keyboard romanizations (toneless pinyin, romaji, Hinglish, Arabizi, Cyrillic-to-Latin, and more).
+`lect` is a language identification library for Python and Rust (`crates/lect` pure-Rust core + `crates/lect-py` `PyO3` bindings). It has zero Python runtime dependencies (no PyTorch, ONNX Runtime, or NumPy) and covers long formal prose, short chat messages, code/noise abstention, mixed-script homoglyph normalization, and 25 informal keyboard romanizations (toneless pinyin, romaji, Hinglish, Arabizi, Cyrillic-to-Latin, and more). An interactive browser demo is available on [Hugging Face Spaces](https://huggingface.co/spaces/LiJiaHua1024/lect).
 
 ## Overview & Architecture
 
