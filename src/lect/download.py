@@ -122,7 +122,7 @@ def _stream_download(
     dest.parent.mkdir(parents=True, exist_ok=True)
     limit = max_bytes if max_bytes is not None else expected_size
     tmp_path: Path | None = None
-    req = urllib.request.Request(url, headers={"User-Agent": "lect/0.4.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "lect/0.4.2"})
     h = hashlib.sha256()
     downloaded = 0
     try:

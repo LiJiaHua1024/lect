@@ -17,7 +17,7 @@ By default, `lect` enables the `rayon` feature for multi-core batch inference. T
 
 ```toml
 [dependencies]
-lect = { version = "0.4.1", default-features = false }
+lect = { version = "0.4.2", default-features = false }
 ```
 
 ## Model Bundles

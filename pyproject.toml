@@ -1,6 +1,6 @@
 [project]
 name = "lect"
-version = "0.4.1"
+version = "0.4.2"
 description = "Fast, accurate, lightweight language identification across every dialect, sociolect, and idiolect."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -32,6 +32,7 @@ lect = "lect.cli:main"
 Homepage = "https://github.com/LiJiaHua1024/lect"
 Repository = "https://github.com/LiJiaHua1024/lect"
 Models = "https://huggingface.co/LiJiaHua1024/lect"
+Demo = "https://huggingface.co/spaces/LiJiaHua1024/lect"
 
 [dependency-groups]
 dev = [
