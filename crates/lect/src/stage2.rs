@@ -20,16 +20,16 @@ pub enum WeightBuf {
 }
 
 impl WeightBuf {
-    fn resolve(bundle: &LectBundle, name: &str) -> Result<Self, String> {
+    fn resolve(bundle: &LectBundle, name: &str, expected_len: usize) -> Result<Self, String> {
         let td = bundle
             .header
             .tensors
             .get(name)
             .ok_or_else(|| format!("Missing tensor: {name}"))?;
         if td.dtype == "f32" {
-            Ok(Self::Mmap(bundle.span(name, "f32")?))
+            Ok(Self::Mmap(bundle.span_exact(name, "f32", expected_len)?))
         } else if td.dtype == "f16" {
-            let sp = bundle.span(name, "f16")?;
+            let sp = bundle.span_exact(name, "f16", expected_len)?;
             let raw = bundle.slice_f16(sp);
             let mut decoded = Vec::with_capacity(raw.len());
             for &bits in raw {
@@ -59,7 +59,10 @@ pub enum DenseWeight {
 
 impl DenseWeight {
     fn resolve_kn(bundle: &LectBundle, name: &str, k: usize, n: usize, use_i8: bool) -> Result<Self, String> {
-        let wb = WeightBuf::resolve(bundle, name)?;
+        let expected = k
+            .checked_mul(n)
+            .ok_or_else(|| format!("Tensor {name} shape {k}x{n} overflow"))?;
+        let wb = WeightBuf::resolve(bundle, name, expected)?;
         if use_i8 {
             Ok(Self::PackedI8(PackedI8Matrix::from_kn_f32(wb.as_slice(bundle), k, n)))
         } else {
@@ -68,7 +71,10 @@ impl DenseWeight {
     }
 
     fn resolve_nk(bundle: &LectBundle, name: &str, n: usize, k: usize, use_i8: bool) -> Result<Self, String> {
-        let wb = WeightBuf::resolve(bundle, name)?;
+        let expected = n
+            .checked_mul(k)
+            .ok_or_else(|| format!("Tensor {name} shape {n}x{k} overflow"))?;
+        let wb = WeightBuf::resolve(bundle, name, expected)?;
         if use_i8 {
             Ok(Self::PackedI8(PackedI8Matrix::from_nk_f32(wb.as_slice(bundle), n, k)))
         } else {
@@ -170,38 +176,90 @@ impl Stage2Spans {
             Some(m) => m,
             None => return Ok(None),
         };
+        if meta.byte_embed_dim == 0
+            || meta.branch_channels == 0
+            || meta.cnn_out_dim == 0
+            || meta.hidden_dim == 0
+            || meta.max_bytes == 0
+            || meta.max_bytes > 65_536
+            || meta.num_dilated_blocks > 32
+        {
+            return Err(format!(
+                "Invalid stage2 dimensions (embed={}, branch={}, cnn_out={}, hidden={}, max_bytes={}, blocks={})",
+                meta.byte_embed_dim,
+                meta.branch_channels,
+                meta.cnn_out_dim,
+                meta.hidden_dim,
+                meta.max_bytes,
+                meta.num_dilated_blocks
+            ));
+        }
+        if !meta.temperature.is_finite()
+            || meta.temperature <= 0.0
+            || !meta.rel_thresh.is_finite()
+            || !meta.noise_thresh.is_finite()
+        {
+            return Err("Invalid stage2 temperature or threshold parameters".to_string());
+        }
         let use_i8 = has_avx2_fma();
         let use_i8_stem = use_i8;
         let e_dim = meta.byte_embed_dim;
         let b_ch = meta.branch_channels;
-        let c_tot = b_ch * 3;
+        let c_tot = b_ch.checked_mul(3).ok_or("stage2 c_tot overflow")?;
+        let c_tot_3 = c_tot.checked_mul(3).ok_or("stage2 pooled dim overflow")?;
+        let dw_len = c_tot.checked_mul(5).ok_or("stage2 dw_w size overflow")?;
         let struct_b = bundle.span("s2.struct_b", "f32")?;
         let st_out_dim = struct_b.elem_len;
+        if st_out_dim == 0 {
+            return Err("s2.struct_b must be non-empty".to_string());
+        }
+        let struct_w_len = st_out_dim
+            .checked_mul(bundle.header.struct_dim)
+            .ok_or("s2.struct_w size overflow")?;
+        let trunk_in_dim = meta
+            .cnn_out_dim
+            .checked_add(st_out_dim)
+            .ok_or("stage2 trunk_in_dim overflow")?;
+        let cls_w_len = bundle
+            .header
+            .num_classes
+            .checked_mul(meta.hidden_dim)
+            .ok_or("s2.cls_w size overflow")?;
+        let embed_rows = (BYTE_PAD_ID as usize) + 1;
+        let embed_len = embed_rows
+            .checked_mul(e_dim)
+            .ok_or("s2.embed_w size overflow")?;
+        let k3 = e_dim.checked_mul(3).ok_or("s2.conv3_w dim overflow")?;
+        let k5 = e_dim.checked_mul(5).ok_or("s2.conv5_w dim overflow")?;
+        let k7 = e_dim.checked_mul(7).ok_or("s2.conv7_w dim overflow")?;
 
         let mut blocks = Vec::with_capacity(meta.num_dilated_blocks);
         for i in 0..meta.num_dilated_blocks {
             let dil = *meta.dilations.get(i).unwrap_or(&(1usize << (i + 1)));
+            if dil == 0 || dil > 65_536 {
+                return Err(format!("Invalid stage2 block {i} dilation: {dil}"));
+            }
             blocks.push(DilatedBlockSpans {
                 dilation: dil,
-                dw_w: WeightBuf::resolve(bundle, &format!("s2.blk{i}.dw_w"))?,
-                dw_b: bundle.span(&format!("s2.blk{i}.dw_b"), "f32")?,
+                dw_w: WeightBuf::resolve(bundle, &format!("s2.blk{i}.dw_w"), dw_len)?,
+                dw_b: bundle.span_exact(&format!("s2.blk{i}.dw_b"), "f32", c_tot)?,
                 pw_w: DenseWeight::resolve_kn(bundle, &format!("s2.blk{i}.pw_w"), c_tot, c_tot, use_i8)?,
-                pw_b: bundle.span(&format!("s2.blk{i}.pw_b"), "f32")?,
-                norm_w: bundle.span(&format!("s2.blk{i}.norm_w"), "f32")?,
-                norm_b: bundle.span(&format!("s2.blk{i}.norm_b"), "f32")?,
+                pw_b: bundle.span_exact(&format!("s2.blk{i}.pw_b"), "f32", c_tot)?,
+                norm_w: bundle.span_exact(&format!("s2.blk{i}.norm_w"), "f32", c_tot)?,
+                norm_b: bundle.span_exact(&format!("s2.blk{i}.norm_b"), "f32", c_tot)?,
             });
         }
-        let attn_b_sp = bundle.span("s2.attn_b", "f32")?;
+        let attn_b_sp = bundle.span_exact("s2.attn_b", "f32", 1)?;
         let attn_b = bundle.slice_f32(attn_b_sp)[0];
         let (noise_w, noise_b) = if meta.has_noise_head {
-            let nw = bundle.span("s2.noise_w", "f32")?;
-            let nb_sp = bundle.span("s2.noise_b", "f32")?;
+            let nw = bundle.span_exact("s2.noise_w", "f32", meta.hidden_dim)?;
+            let nb_sp = bundle.span_exact("s2.noise_b", "f32", 1)?;
             (Some(nw), bundle.slice_f32(nb_sp)[0])
         } else {
             (None, 0.0)
         };
 
-        let embed_wb = WeightBuf::resolve(bundle, "s2.embed_w")?;
+        let embed_wb = WeightBuf::resolve(bundle, "s2.embed_w", embed_len)?;
         let embed_w = if use_i8_stem {
             EmbedTable::QuantizedU7(QuantizedByteEmbed::from_f32(embed_wb.as_slice(bundle)))
         } else {
@@ -210,33 +268,33 @@ impl Stage2Spans {
 
         Ok(Some(Self {
             embed_w,
-            conv3_w: DenseWeight::resolve_kn(bundle, "s2.conv3_w", 3 * e_dim, b_ch, use_i8_stem)?,
-            conv5_w: DenseWeight::resolve_kn(bundle, "s2.conv5_w", 5 * e_dim, b_ch, use_i8_stem)?,
-            conv7_w: DenseWeight::resolve_kn(bundle, "s2.conv7_w", 7 * e_dim, b_ch, use_i8_stem)?,
-            conv_b: bundle.span("s2.conv_b", "f32")?,
-            norm1_w: bundle.span("s2.norm1_w", "f32")?,
-            norm1_b: bundle.span("s2.norm1_b", "f32")?,
+            conv3_w: DenseWeight::resolve_kn(bundle, "s2.conv3_w", k3, b_ch, use_i8_stem)?,
+            conv5_w: DenseWeight::resolve_kn(bundle, "s2.conv5_w", k5, b_ch, use_i8_stem)?,
+            conv7_w: DenseWeight::resolve_kn(bundle, "s2.conv7_w", k7, b_ch, use_i8_stem)?,
+            conv_b: bundle.span_exact("s2.conv_b", "f32", c_tot)?,
+            norm1_w: bundle.span_exact("s2.norm1_w", "f32", c_tot)?,
+            norm1_b: bundle.span_exact("s2.norm1_b", "f32", c_tot)?,
             blocks,
-            attn_w: bundle.span("s2.attn_w", "f32")?,
+            attn_w: bundle.span_exact("s2.attn_w", "f32", c_tot)?,
             attn_b,
-            proj_ln_w: bundle.span("s2.proj_ln_w", "f32")?,
-            proj_ln_b: bundle.span("s2.proj_ln_b", "f32")?,
-            proj_w: DenseWeight::resolve_nk(bundle, "s2.proj_w", meta.cnn_out_dim, c_tot * 3, use_i8)?,
-            proj_b: bundle.span("s2.proj_b", "f32")?,
-            struct_w: WeightBuf::resolve(bundle, "s2.struct_w")?,
+            proj_ln_w: bundle.span_exact("s2.proj_ln_w", "f32", c_tot_3)?,
+            proj_ln_b: bundle.span_exact("s2.proj_ln_b", "f32", c_tot_3)?,
+            proj_w: DenseWeight::resolve_nk(bundle, "s2.proj_w", meta.cnn_out_dim, c_tot_3, use_i8)?,
+            proj_b: bundle.span_exact("s2.proj_b", "f32", meta.cnn_out_dim)?,
+            struct_w: WeightBuf::resolve(bundle, "s2.struct_w", struct_w_len)?,
             struct_b,
-            trunk_ln_w: bundle.span("s2.trunk_ln_w", "f32")?,
-            trunk_ln_b: bundle.span("s2.trunk_ln_b", "f32")?,
+            trunk_ln_w: bundle.span_exact("s2.trunk_ln_w", "f32", trunk_in_dim)?,
+            trunk_ln_b: bundle.span_exact("s2.trunk_ln_b", "f32", trunk_in_dim)?,
             trunk_w: DenseWeight::resolve_nk(
                 bundle,
                 "s2.trunk_w",
                 meta.hidden_dim,
-                meta.cnn_out_dim + st_out_dim,
+                trunk_in_dim,
                 use_i8,
             )?,
-            trunk_b: bundle.span("s2.trunk_b", "f32")?,
-            cls_w: WeightBuf::resolve(bundle, "s2.cls_w")?,
-            cls_b: bundle.span("s2.cls_b", "f32")?,
+            trunk_b: bundle.span_exact("s2.trunk_b", "f32", meta.hidden_dim)?,
+            cls_w: WeightBuf::resolve(bundle, "s2.cls_w", cls_w_len)?,
+            cls_b: bundle.span_exact("s2.cls_b", "f32", bundle.header.num_classes)?,
             noise_w,
             noise_b,
             byte_embed_dim: e_dim,
@@ -266,9 +324,11 @@ impl Stage2Spans {
                 DenseWeight::PackedI8(c7),
             ) => {
                 let x_len = (valid_len + 6) * e_dim;
-                ws.x_pad_u8.resize(x_len, eq.zero_q);
+                // Keep 4 trailing zero-code slack bytes so 4-byte SIMD k_pad reads stay in bounds
+                // even when e_dim is not a multiple of 4.
+                ws.x_pad_u8.resize(x_len + 4, eq.zero_q);
                 ws.x_pad_u8[..3 * e_dim].fill(eq.zero_q);
-                ws.x_pad_u8[(valid_len + 3) * e_dim..x_len].fill(eq.zero_q);
+                ws.x_pad_u8[(valid_len + 3) * e_dim..x_len + 4].fill(eq.zero_q);
                 for (t, &b) in byte_ids.iter().enumerate().take(valid_len) {
                     let bid = b as usize;
                     ws.x_pad_u8[(t + 3) * e_dim..(t + 4) * e_dim]

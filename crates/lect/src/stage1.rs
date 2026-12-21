@@ -81,6 +81,23 @@ pub struct Stage1Spans {
 impl Stage1Spans {
     pub fn resolve(bundle: &LectBundle) -> Result<Self, String> {
         let h = &bundle.header;
+        if h.stage1.embed_dim == 0 || h.stage1.hidden_dim == 0 {
+            return Err(format!(
+                "stage1 dimensions must be non-zero (embed_dim={}, hidden_dim={})",
+                h.stage1.embed_dim, h.stage1.hidden_dim
+            ));
+        }
+        if !h.stage1.num_buckets.is_power_of_two() {
+            return Err(format!(
+                "stage1 num_buckets must be power of two, got {}",
+                h.stage1.num_buckets
+            ));
+        }
+        let d_in = h
+            .stage1
+            .embed_dim
+            .checked_add(h.struct_dim)
+            .ok_or("stage1 input dimension overflow")?;
         let emb_dtype = h
             .tensors
             .get("s1.emb_q")
@@ -88,7 +105,14 @@ impl Stage1Spans {
             .dtype
             .as_str();
         let (emb_q, emb_quant) = match emb_dtype {
-            "i8" => (bundle.span("s1.emb_q", "i8")?, EmbQuant::Int8),
+            "i8" => {
+                let need = h
+                    .stage1
+                    .num_buckets
+                    .checked_mul(h.stage1.embed_dim)
+                    .ok_or("s1.emb_q (i8) size overflow")?;
+                (bundle.span_exact("s1.emb_q", "i8", need)?, EmbQuant::Int8)
+            }
             "u4" => {
                 if h.stage1.embed_dim % 16 != 0 {
                     return Err(format!(
@@ -96,41 +120,34 @@ impl Stage1Spans {
                         h.stage1.embed_dim
                     ));
                 }
-                let q = bundle.span("s1.emb_q", "u4")?;
-                let emb_min = bundle.span("s1.emb_min", "f16")?;
+                let need = h
+                    .stage1
+                    .num_buckets
+                    .checked_mul(h.stage1.embed_dim / 2)
+                    .ok_or("s1.emb_q (u4) size overflow")?;
+                let q = bundle.span_exact("s1.emb_q", "u4", need)?;
+                let emb_min = bundle.span_exact("s1.emb_min", "f16", h.stage1.num_buckets)?;
                 (q, EmbQuant::UInt4Asym { emb_min })
             }
             other => return Err(format!("Unsupported s1.emb_q dtype: {other}")),
         };
-        if !h.stage1.num_buckets.is_power_of_two() {
-            return Err(format!(
-                "stage1 num_buckets must be power of two, got {}",
-                h.stage1.num_buckets
-            ));
-        }
-        let emb_scale = bundle.span("s1.emb_scale", "f16")?;
-        if emb_scale.elem_len < h.stage1.num_buckets {
-            return Err("s1.emb_scale shorter than num_buckets".to_string());
-        }
-        match emb_quant {
-            EmbQuant::Int8 => {
-                if emb_q.elem_len < h.stage1.num_buckets * h.stage1.embed_dim {
-                    return Err("s1.emb_q (i8) shorter than num_buckets * embed_dim".to_string());
-                }
-            }
-            EmbQuant::UInt4Asym { emb_min } => {
-                if emb_q.elem_len < h.stage1.num_buckets * (h.stage1.embed_dim / 2) {
-                    return Err("s1.emb_q (u4) shorter than num_buckets * embed_dim / 2".to_string());
-                }
-                if emb_min.elem_len < h.stage1.num_buckets {
-                    return Err("s1.emb_min shorter than num_buckets".to_string());
-                }
-            }
-        }
-        let fc1_w = bundle.span("s1.fc1_w", "f32")?;
-        let fc2_w = bundle.span("s1.fc2_w", "f32")?;
+        let emb_scale = bundle.span_exact("s1.emb_scale", "f16", h.stage1.num_buckets)?;
+        let in_norm_w = bundle.span_exact("s1.in_norm_w", "f32", d_in)?;
+        let in_norm_b = bundle.span_exact("s1.in_norm_b", "f32", d_in)?;
+        let fc1_len = h
+            .stage1
+            .hidden_dim
+            .checked_mul(d_in)
+            .ok_or("s1.fc1_w size overflow")?;
+        let fc1_w = bundle.span_exact("s1.fc1_w", "f32", fc1_len)?;
+        let fc1_b = bundle.span_exact("s1.fc1_b", "f32", h.stage1.hidden_dim)?;
+        let fc2_len = h
+            .num_classes
+            .checked_mul(h.stage1.hidden_dim)
+            .ok_or("s1.fc2_w size overflow")?;
+        let fc2_w = bundle.span_exact("s1.fc2_w", "f32", fc2_len)?;
+        let fc2_b = bundle.span_exact("s1.fc2_b", "f32", h.num_classes)?;
         let use_i8 = has_avx2_fma();
-        let d_in = h.stage1.embed_dim + h.struct_dim;
         let fc1_q = if use_i8 {
             Some(PackedI8Matrix::from_nk_f32(
                 bundle.slice_f32(fc1_w),
@@ -153,13 +170,13 @@ impl Stage1Spans {
             emb_q,
             emb_scale,
             emb_quant,
-            in_norm_w: bundle.span("s1.in_norm_w", "f32")?,
-            in_norm_b: bundle.span("s1.in_norm_b", "f32")?,
+            in_norm_w,
+            in_norm_b,
             fc1_w,
-            fc1_b: bundle.span("s1.fc1_b", "f32")?,
+            fc1_b,
             fc1_q,
             fc2_w,
-            fc2_b: bundle.span("s1.fc2_b", "f32")?,
+            fc2_b,
             fc2_q,
             num_buckets: h.stage1.num_buckets,
             embed_dim: h.stage1.embed_dim,

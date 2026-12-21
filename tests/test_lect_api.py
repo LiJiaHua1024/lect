@@ -229,6 +229,120 @@ def test_downloader_mirror_fallback_and_sha256_verification(
         srv.server_close()
 
 
+def test_downloader_enforces_size_limit_url_scheme_and_concurrency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"LECT_SAFE_BUNDLE_" * 100
+    good_sha = hashlib.sha256(payload).hexdigest()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/huge_header":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload) + 1024))
+                self.end_headers()
+                self.wfile.write(payload + b"x" * 1024)
+            elif self.path == "/huge_stream":
+                # No Content-Length header; streams past size_bytes
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(payload + b"overflow")
+            elif self.path == "/good":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setitem(
+            MODEL_SPECS,
+            "default",
+            ModelSpec("default", "safe.lect", good_sha, len(payload)),
+        )
+        base = f"http://127.0.0.1:{port}"
+
+        # Reject non-HTTP(S) URL schemes
+        with pytest.raises(RuntimeError, match="Unsupported download URL"):
+            download_model("default", dest_dir=tmp_path / "scheme", mirror_urls=["file:///etc/passwd"])
+
+        # Reject oversized Content-Length and oversized streaming body without Content-Length
+        for ep in ("/huge_header", "/huge_stream"):
+            d = tmp_path / ep.lstrip("/")
+            with pytest.raises(RuntimeError, match="exceeds limit|exceeded maximum allowed size"):
+                download_model("default", dest_dir=d, mirror_urls=[f"{base}{ep}"])
+            assert not (d / "safe.lect").exists()
+            assert not list(d.glob("*.tmp*"))
+
+        # Concurrent multi-threaded downloads into the same directory never collide on temp files
+        conc_dir = tmp_path / "concurrent"
+
+        def _fetch(_: int) -> Path:
+            return download_model("default", dest_dir=conc_dir, force=True, mirror_urls=[f"{base}/good"])
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            paths = list(ex.map(_fetch, range(8)))
+        assert all(p == conc_dir / "safe.lect" for p in paths)
+        assert (conc_dir / "safe.lect").read_bytes() == payload
+        assert not list(conc_dir.glob("*.tmp*"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_resolve_model_path_rejects_cwd_hijack_and_tampered_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    valid_bytes = b"LECT_VERIFIED_BYTES_0123456789"
+    valid_sha = hashlib.sha256(valid_bytes).hexdigest()
+    fname = "audit_test.lect"
+
+    monkeypatch.delenv("LECT_MODEL_PATH", raising=False)
+    monkeypatch.setitem(
+        MODEL_SPECS,
+        "default",
+        ModelSpec("default", fname, valid_sha, len(valid_bytes)),
+    )
+
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    monkeypatch.setenv("LECT_CACHE_DIR", str(cache_root))
+
+    # 1. Ambient CWD models/<fname> must NEVER be picked up, even with valid bytes
+    cwd_root = tmp_path / "untrusted_cwd"
+    (cwd_root / "models").mkdir(parents=True)
+    (cwd_root / "models" / fname).write_bytes(valid_bytes)
+    monkeypatch.chdir(cwd_root)
+    with pytest.raises(FileNotFoundError):
+        lect.resolve_model_path(auto_download=False)
+
+    # 2. Tampered file in cache_dir must be rejected when auto_download=False
+    cached = cache_root / fname
+    cached.write_bytes(b"TAMPERED_PAYLOAD_NOT_THE_MODEL")
+    with pytest.raises(ValueError, match="integrity verification failed"):
+        lect.resolve_model_path(auto_download=False)
+
+    # 3. Valid cached file passes SHA-256 + size check
+    cached.write_bytes(valid_bytes)
+    assert lect.resolve_model_path(auto_download=False) == cached
+
+    # 4. Explicit model_path with expected_sha256 verifies digest
+    explicit = tmp_path / "pinned.lect"
+    explicit.write_bytes(valid_bytes)
+    assert lect.resolve_model_path(explicit, expected_sha256=valid_sha) == explicit
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        lect.resolve_model_path(explicit, expected_sha256="0" * 64)
+
+
 @pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
 def test_cli_detect_json_info_and_subcommand_disambiguation(capsys: pytest.CaptureFixture[str]) -> None:
     rc = cli_main(["--json", "--model", str(BUNDLE_PATH), "ni zai gan ma ne"])

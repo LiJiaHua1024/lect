@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +18,7 @@ ModelVariant = Literal["default", "fast"]
 HF_REPO_ID = "LiJiaHua1024/lect"
 GITHUB_REPO = "LiJiaHua1024/lect"
 RELEASE_TAG = "v0.4.0"
+_ALLOWED_SCHEMES = frozenset({"http", "https"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,30 +80,78 @@ def build_mirror_urls(filename: str) -> list[str]:
     return [hf_url, gh_url]
 
 
+def _validate_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in _ALLOWED_SCHEMES or not parsed.netloc:
+        raise ValueError(f"Unsupported download URL (expected http/https): {url!r}")
+
+
+def _verify_file_integrity(
+    path: Path,
+    *,
+    expected_sha256: str | None = None,
+    expected_size: int | None = None,
+) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"lect model bundle is not a regular file: {path}")
+    if expected_size is not None:
+        actual_size = path.stat().st_size
+        if actual_size != expected_size:
+            raise ValueError(
+                f"Model size mismatch for {path.name}: expected {expected_size} bytes, got {actual_size}"
+            )
+    if expected_sha256 is not None:
+        actual_sha = _sha256_file(path)
+        if actual_sha != expected_sha256.lower():
+            raise ValueError(
+                f"SHA-256 checksum mismatch for {path.name}: expected {expected_sha256.lower()}, got {actual_sha}"
+            )
+
+
 def _stream_download(
     url: str,
     dest: Path,
     expected_sha256: str | None,
     *,
+    expected_size: int | None = None,
+    max_bytes: int | None = None,
     timeout: float = 30.0,
     show_progress: bool = False,
 ) -> None:
+    _validate_url(url)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
-    req = urllib.request.Request(url, headers={"User-Agent": "lect/0.4.0"})
+    limit = max_bytes if max_bytes is not None else expected_size
+    tmp_path: Path | None = None
+    req = urllib.request.Request(url, headers={"User-Agent": "lect/0.4.1"})
     h = hashlib.sha256()
     downloaded = 0
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            total = int(resp.headers.get("Content-Length") or 0)
-            with tmp.open("wb") as out_fh:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest.parent,
+            prefix=f".{dest.name}.tmp.",
+            suffix=".part",
+            delete=False,
+        ) as out_fh:
+            tmp_path = Path(out_fh.name)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_len = resp.headers.get("Content-Length")
+                total = int(raw_len) if (raw_len and raw_len.isdigit()) else 0
+                if limit is not None and total > limit:
+                    raise ValueError(
+                        f"Download Content-Length ({total} bytes) exceeds limit ({limit} bytes) for {dest.name}"
+                    )
                 while True:
                     chunk = resp.read(256 * 1024)
                     if not chunk:
                         break
+                    downloaded += len(chunk)
+                    if limit is not None and downloaded > limit:
+                        raise ValueError(
+                            f"Download exceeded maximum allowed size ({limit} bytes) for {dest.name}"
+                        )
                     out_fh.write(chunk)
                     h.update(chunk)
-                    downloaded += len(chunk)
                     if show_progress and total > 0:
                         pct = min(100.0, downloaded * 100.0 / total)
                         mb_d = downloaded / (1024 * 1024)
@@ -110,19 +161,32 @@ def _stream_download(
         if show_progress:
             sys.stderr.write("\n")
             sys.stderr.flush()
-        digest = h.hexdigest()
-        if expected_sha256 and digest != expected_sha256:
+        if expected_size is not None and downloaded != expected_size:
             raise ValueError(
-                f"SHA-256 checksum mismatch for {dest.name}: expected {expected_sha256}, got {digest}"
+                f"Download size mismatch for {dest.name}: expected {expected_size} bytes, got {downloaded}"
             )
-        os.replace(tmp, dest)
-    except Exception:
-        if tmp.exists():
+        digest = h.hexdigest()
+        if expected_sha256 and digest != expected_sha256.lower():
+            raise ValueError(
+                f"SHA-256 checksum mismatch for {dest.name}: expected {expected_sha256.lower()}, got {digest}"
+            )
+        try:
+            os.replace(tmp_path, dest)
+            tmp_path = None
+        except PermissionError:
+            if (
+                dest.is_file()
+                and (expected_size is None or dest.stat().st_size == expected_size)
+                and (expected_sha256 is None or _sha256_file(dest) == expected_sha256.lower())
+            ):
+                return
+            raise
+    finally:
+        if tmp_path is not None and tmp_path.exists():
             try:
-                tmp.unlink()
+                tmp_path.unlink()
             except OSError:
                 pass
-        raise
 
 
 def download_model(
@@ -142,8 +206,11 @@ def download_model(
     target_dir = Path(dest_dir) if dest_dir is not None else cache_dir()
     target_path = target_dir / spec.filename
 
-    if target_path.exists() and not force and (not verify or _sha256_file(target_path) == spec.sha256):
-        return target_path
+    if target_path.is_file() and not force:
+        if not verify:
+            return target_path
+        if target_path.stat().st_size == spec.size_bytes and _sha256_file(target_path) == spec.sha256:
+            return target_path
 
     urls = mirror_urls if mirror_urls is not None else build_mirror_urls(spec.filename)
     errors: list[str] = []
@@ -153,6 +220,8 @@ def download_model(
                 url,
                 target_path,
                 spec.sha256 if verify else None,
+                expected_size=spec.size_bytes if verify else None,
+                max_bytes=spec.size_bytes,
                 timeout=timeout,
                 show_progress=show_progress,
             )

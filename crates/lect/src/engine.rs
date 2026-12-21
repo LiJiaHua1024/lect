@@ -321,42 +321,48 @@ impl LectEngine {
             if let Some(cands) = candidates
                 && !cands.is_empty()
             {
+                let mut valid_cands: Vec<usize> = Vec::with_capacity(cands.len());
                 let mut sub_logits: Vec<f32> = Vec::with_capacity(cands.len());
                 for &idx in cands {
-                    sub_logits.push(ws.logits1[idx]);
-                }
-                let mut sub_probs = Vec::with_capacity(cands.len());
-                softmax_into(&sub_logits, &mut sub_probs);
-                ws.order_scratch.clear();
-                ws.order_scratch
-                    .extend(cands.iter().copied().zip(sub_probs));
-                ws.order_scratch
-                    .sort_by(|a, b| b.1.total_cmp(&a.1));
-                let k = top_k.max(1).min(ws.order_scratch.len());
-                let (best_idx, best_p) = ws.order_scratch[0];
-                let mut inline = [(0u16, 0.0f32); 8];
-                let extra = if k <= 8 {
-                    for (slot, &(idx, p)) in inline.iter_mut().zip(ws.order_scratch[..k].iter()) {
-                        *slot = (idx as u16, p);
+                    if idx < ws.logits1.len() {
+                        valid_cands.push(idx);
+                        sub_logits.push(ws.logits1[idx]);
                     }
-                    None
-                } else {
-                    Some(
-                        ws.order_scratch[..k]
-                            .iter()
-                            .map(|&(idx, p)| (idx as u16, p))
-                            .collect(),
-                    )
-                };
-                return IndexedDetection {
-                    best_idx: best_idx as u16,
-                    prob: best_p,
-                    is_reliable: best_p >= rel_th,
-                    used_stage2: used_s2,
-                    top_k_len: k.min(8) as u8,
-                    top_k_inline: inline,
-                    top_k_extra: extra,
-                };
+                }
+                if !valid_cands.is_empty() {
+                    let mut sub_probs = Vec::with_capacity(valid_cands.len());
+                    softmax_into(&sub_logits, &mut sub_probs);
+                    ws.order_scratch.clear();
+                    ws.order_scratch
+                        .extend(valid_cands.into_iter().zip(sub_probs));
+                    ws.order_scratch
+                        .sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let k = top_k.max(1).min(ws.order_scratch.len());
+                    let (best_idx, best_p) = ws.order_scratch[0];
+                    let mut inline = [(0u16, 0.0f32); 8];
+                    let extra = if k <= 8 {
+                        for (slot, &(idx, p)) in inline.iter_mut().zip(ws.order_scratch[..k].iter()) {
+                            *slot = (idx as u16, p);
+                        }
+                        None
+                    } else {
+                        Some(
+                            ws.order_scratch[..k]
+                                .iter()
+                                .map(|&(idx, p)| (idx as u16, p))
+                                .collect(),
+                        )
+                    };
+                    return IndexedDetection {
+                        best_idx: best_idx as u16,
+                        prob: best_p,
+                        is_reliable: best_p >= rel_th,
+                        used_stage2: used_s2,
+                        top_k_len: k.min(8) as u8,
+                        top_k_inline: inline,
+                        top_k_extra: extra,
+                    };
+                }
             }
 
             // Full 122-class softmax (reuses ws.probs when Auto early-exit already computed it!)

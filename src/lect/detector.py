@@ -9,7 +9,13 @@ from pathlib import Path
 
 from lect._core import NativeEngine
 from lect.aliases import LabelResolver
-from lect.download import MODEL_SPECS, ModelVariant, cache_dir, download_model
+from lect.download import (
+    MODEL_SPECS,
+    ModelVariant,
+    _verify_file_integrity,
+    cache_dir,
+    download_model,
+)
 from lect.types import Candidate, Detection, Mode
 
 DEFAULT_MODEL_FILENAME = MODEL_SPECS["default"].filename
@@ -22,41 +28,68 @@ def resolve_model_path(
     *,
     variant: ModelVariant = "default",
     auto_download: bool = True,
+    verify: bool = True,
+    expected_sha256: str | None = None,
 ) -> Path:
-    """Locate a `.lect` model bundle across explicit arg, env var, package dir, repo, and cache.
+    """Locate a `.lect` model bundle across explicit arg, env var, package dir, and cache.
 
-    When `auto_download=True` (default), automatically downloads and SHA-256 verifies the
-    official bundle into `cache_dir()` if no local copy is found.
+    Auto-discovered official bundles (package dir and `cache_dir()`) are verified against the
+    pinned SHA-256 digest and byte size when `verify=True` (default). Ambient current working
+    directory discovery is intentionally disabled.
     """
+    if variant not in MODEL_SPECS:
+        raise ValueError(f"Unknown model variant {variant!r}; expected one of {sorted(MODEL_SPECS)}")
+    spec = MODEL_SPECS[variant]
+
     if model_path is not None:
         p = Path(model_path)
-        if not p.exists():
+        if not p.is_file():
             raise FileNotFoundError(f"lect model bundle not found: {p}")
+        if expected_sha256 is not None:
+            _verify_file_integrity(p, expected_sha256=expected_sha256)
         return p
 
     env_path = os.environ.get("LECT_MODEL_PATH")
     if env_path:
         p = Path(env_path)
-        if p.exists():
-            return p
-        raise FileNotFoundError(f"LECT_MODEL_PATH points to missing file: {p}")
+        if not p.is_file():
+            raise FileNotFoundError(f"LECT_MODEL_PATH points to missing file: {p}")
+        if expected_sha256 is not None:
+            _verify_file_integrity(p, expected_sha256=expected_sha256)
+        return p
 
-    fname = MODEL_SPECS[variant].filename
+    fname = spec.filename
     pkg_dir = Path(__file__).resolve().parent
-    search_paths = (
-        pkg_dir / "models" / fname,
-        pkg_dir.parents[1] / "models" / fname,
-        Path.cwd() / "models" / fname,
-        cache_dir() / fname,
-    )
-    for cand in search_paths:
-        if cand.exists():
+    search_list: list[Path] = [pkg_dir / "models" / fname]
+    if pkg_dir.parent.name == "src":
+        search_list.append(pkg_dir.parents[1] / "models" / fname)
+    search_list.append(cache_dir() / fname)
+
+    target_sha = expected_sha256 or spec.sha256
+    target_size = None if expected_sha256 is not None else spec.size_bytes
+    integrity_errors: list[str] = []
+
+    for cand in search_list:
+        if not cand.is_file():
+            continue
+        if not verify:
             return cand
+        try:
+            _verify_file_integrity(cand, expected_sha256=target_sha, expected_size=target_size)
+            return cand
+        except ValueError as exc:
+            integrity_errors.append(f"{cand}: {exc}")
 
-    if auto_download:
-        return download_model(variant, show_progress=False)
+    if auto_download and expected_sha256 is None:
+        return download_model(variant, verify=verify, show_progress=False)
 
-    searched = "\n  - ".join(str(c) for c in search_paths)
+    if integrity_errors:
+        detail = "\n  - ".join(integrity_errors)
+        raise ValueError(
+            f"Found existing model bundle(s) for '{fname}', but integrity verification failed:\n  - {detail}"
+        )
+
+    searched = "\n  - ".join(str(c) for c in search_list)
     raise FileNotFoundError(
         f"Could not find lect model bundle '{fname}'.\n"
         f"Searched:\n  - {searched}\n"
@@ -73,8 +106,15 @@ class Detector:
         *,
         mode: Mode = "auto",
         auto_download: bool = True,
+        verify: bool = True,
+        expected_sha256: str | None = None,
     ) -> None:
-        self._path = resolve_model_path(model_path, auto_download=auto_download)
+        self._path = resolve_model_path(
+            model_path,
+            auto_download=auto_download,
+            verify=verify,
+            expected_sha256=expected_sha256,
+        )
         self._engine = NativeEngine(self._path)
         self._default_mode: Mode = mode
         self._labels: tuple[str, ...] = tuple(self._engine.labels)

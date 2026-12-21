@@ -10,6 +10,8 @@ use std::path::Path;
 use memmap2::Mmap;
 use serde::Deserialize;
 
+use crate::features::D_STRUCT;
+
 const MAGIC: &[u8; 8] = b"LECT0001";
 const ALIGN: usize = 64;
 
@@ -157,7 +159,47 @@ impl LectBundle {
         }
         let header: BundleHeader = serde_json::from_slice(&raw[12..hdr_end])
             .map_err(|e| format!("Invalid bundle header JSON: {e}"))?;
-        let data_start = (hdr_end + ALIGN - 1) & !(ALIGN - 1);
+        if header.num_classes == 0 || header.num_classes > u16::MAX as usize {
+            return Err(format!(
+                "Invalid num_classes {} (expected 1..={})",
+                header.num_classes,
+                u16::MAX
+            ));
+        }
+        if header.labels.len() != header.num_classes {
+            return Err(format!(
+                "Header labels length ({}) does not match num_classes ({})",
+                header.labels.len(),
+                header.num_classes
+            ));
+        }
+        if header.struct_dim == 0 || header.struct_dim > D_STRUCT {
+            return Err(format!(
+                "Invalid struct_dim {} (expected 1..={D_STRUCT})",
+                header.struct_dim
+            ));
+        }
+        if header.has_stage2 != header.stage2.is_some() {
+            return Err("Header has_stage2 flag disagrees with stage2 metadata presence".to_string());
+        }
+        if !header.stage1.temperature.is_finite() || header.stage1.temperature <= 0.0 {
+            return Err(format!(
+                "Invalid stage1 temperature {}",
+                header.stage1.temperature
+            ));
+        }
+        if !header.stage1.rel_thresh.is_finite()
+            || !header.cascade.tau.is_finite()
+            || !header.cascade.margin.is_finite()
+            || !header.cascade.s1_weight.is_finite()
+            || !header.cascade.noise_alpha.is_finite()
+        {
+            return Err("Bundle header contains non-finite threshold/cascade parameters".to_string());
+        }
+        let data_start = hdr_end
+            .checked_add(ALIGN - 1)
+            .ok_or("Header alignment overflow")?
+            & !(ALIGN - 1);
         if data_start > raw.len() {
             return Err("Bundle data section starts past EOF".to_string());
         }
@@ -201,10 +243,32 @@ impl LectBundle {
             "f32" => 4,
             _ => return Err(format!("Unsupported dtype {expected_dtype}")),
         };
+        if td.nbytes % elem_size != 0 {
+            return Err(format!(
+                "Tensor {name} byte size {} is not divisible by {elem_size}",
+                td.nbytes
+            ));
+        }
         Ok(TensorSpan {
             byte_start: self.data_start + td.offset,
             elem_len: td.nbytes / elem_size,
         })
+    }
+
+    pub fn span_exact(
+        &self,
+        name: &str,
+        expected_dtype: &str,
+        expected_len: usize,
+    ) -> Result<TensorSpan, String> {
+        let sp = self.span(name, expected_dtype)?;
+        if sp.elem_len != expected_len {
+            return Err(format!(
+                "Tensor {name} length mismatch: expected {expected_len} {expected_dtype} elements, got {}",
+                sp.elem_len
+            ));
+        }
+        Ok(sp)
     }
 
     #[inline]

@@ -488,6 +488,89 @@ mod tests {
         assert!(Detector::from_file("definitely_missing_lect_bundle.lect").is_err());
     }
 
+    fn build_synthetic_bundle(header_json: &serde_json::Value, data_len: usize) -> Vec<u8> {
+        let hdr_bytes = serde_json::to_vec(header_json).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"LECT0001");
+        out.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hdr_bytes);
+        let pad = (64 - (out.len() % 64)) % 64;
+        out.resize(out.len() + pad + data_len, 0u8);
+        out
+    }
+
+    #[test]
+    fn malformed_bundle_dimensions_return_err() {
+        let base = |num_classes: usize, labels: Vec<&str>, struct_dim: usize, fc1_bytes: usize, temp: f32| {
+            serde_json::json!({
+                "format": "LECT0001",
+                "version": 1,
+                "model_name": "synthetic",
+                "labels": labels,
+                "num_classes": num_classes,
+                "struct_dim": struct_dim,
+                "stage1": {
+                    "num_buckets": 4,
+                    "embed_dim": 16,
+                    "hidden_dim": 8,
+                    "temperature": temp,
+                    "rel_thresh": 0.2
+                },
+                "has_stage2": false,
+                "stage2": null,
+                "cascade": {
+                    "tau": 0.9,
+                    "margin": 0.5,
+                    "min_len": 16,
+                    "s1_weight": 0.5,
+                    "noise_alpha": 0.5
+                },
+                "tensors": {
+                    "s1.emb_q": { "offset": 0, "nbytes": 64, "dtype": "i8", "shape": [4, 16] },
+                    "s1.emb_scale": { "offset": 64, "nbytes": 8, "dtype": "f16", "shape": [4] },
+                    "s1.in_norm_w": { "offset": 128, "nbytes": (16 + struct_dim) * 4, "dtype": "f32", "shape": [16 + struct_dim] },
+                    "s1.in_norm_b": { "offset": 512, "nbytes": (16 + struct_dim) * 4, "dtype": "f32", "shape": [16 + struct_dim] },
+                    "s1.fc1_w": { "offset": 1024, "nbytes": fc1_bytes, "dtype": "f32", "shape": [8, 16 + struct_dim] },
+                    "s1.fc1_b": { "offset": 4096, "nbytes": 32, "dtype": "f32", "shape": [8] },
+                    "s1.fc2_w": { "offset": 4160, "nbytes": num_classes.max(1) * 8 * 4, "dtype": "f32", "shape": [num_classes.max(1), 8] },
+                    "s1.fc2_b": { "offset": 4608, "nbytes": num_classes.max(1) * 4, "dtype": "f32", "shape": [num_classes.max(1)] }
+                }
+            })
+        };
+
+        // Sanity: valid synthetic Stage-1 bundle loads and runs cleanly
+        let ok_hdr = base(2, vec!["eng_Latn", "fra_Latn"], 4, 8 * 20 * 4, 1.0);
+        let ok_raw = build_synthetic_bundle(&ok_hdr, 8192);
+        let det = Detector::from_bytes(&ok_raw).expect("valid synthetic bundle");
+        assert_eq!(det.labels().len(), 2);
+        let _ = det.detect("hello world");
+
+        // Reject label count mismatch
+        let bad_labels = build_synthetic_bundle(&base(2, vec!["eng_Latn"], 4, 8 * 20 * 4, 1.0), 8192);
+        assert!(Detector::from_bytes(&bad_labels).is_err());
+
+        // Reject zero classes
+        let bad_zero_cls = build_synthetic_bundle(&base(0, vec![], 4, 8 * 20 * 4, 1.0), 8192);
+        assert!(Detector::from_bytes(&bad_zero_cls).is_err());
+
+        // Reject struct_dim > D_STRUCT (50)
+        let bad_struct = build_synthetic_bundle(&base(2, vec!["eng_Latn", "fra_Latn"], 64, 8 * 80 * 4, 1.0), 8192);
+        assert!(Detector::from_bytes(&bad_struct).is_err());
+
+        // Reject truncated fc1_w tensor (prevents SIMD/GEMV OOB)
+        let bad_fc1 = build_synthetic_bundle(&base(2, vec!["eng_Latn", "fra_Latn"], 4, 16, 1.0), 8192);
+        assert!(Detector::from_bytes(&bad_fc1).is_err());
+
+        // Reject non-positive temperature
+        let bad_temp = build_synthetic_bundle(&base(2, vec!["eng_Latn", "fra_Latn"], 4, 8 * 20 * 4, 0.0), 8192);
+        assert!(Detector::from_bytes(&bad_temp).is_err());
+
+        // Reject has_stage2 flag disagreement
+        let mut bad_s2_flag = base(2, vec!["eng_Latn", "fra_Latn"], 4, 8 * 20 * 4, 1.0);
+        bad_s2_flag["has_stage2"] = serde_json::json!(true);
+        assert!(Detector::from_bytes(&build_synthetic_bundle(&bad_s2_flag, 8192)).is_err());
+    }
+
     fn find_local_bundle() -> Option<PathBuf> {
         let mut candidates = Vec::new();
         if let Ok(p) = std::env::var("LECT_MODEL_PATH") {
