@@ -67,7 +67,7 @@ enum CandidateBacking {
 }
 
 /// Single ranked language candidate with calibrated probability (native Rust frozen object).
-#[pyclass(frozen, module = "lect.types")]
+#[pyclass(frozen, from_py_object, module = "lect.types")]
 #[derive(Clone)]
 pub struct Candidate {
     backing: CandidateBacking,
@@ -233,7 +233,7 @@ impl Candidate {
         )
     }
 
-    fn __reduce__(&self, py: Python<'_>) -> PyResult<(PyObject, PyObject)> {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         let cls = py.get_type::<Candidate>().into_any().unbind();
         let args = (
             self.label(py),
@@ -249,7 +249,7 @@ impl Candidate {
         Ok((cls, args))
     }
 
-    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<PyObject> {
+    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<Py<PyAny>> {
         let py = other.py();
         if let Ok(o) = other.extract::<PyRef<'_, Candidate>>() {
             match op {
@@ -571,7 +571,7 @@ impl Detection {
         )
     }
 
-    fn __reduce__(&self, py: Python<'_>) -> PyResult<(PyObject, PyObject)> {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         let cls = py.get_type::<Detection>().into_any().unbind();
         let top_k: Vec<Py<Candidate>> = self
             .top_k_vec()
@@ -596,7 +596,7 @@ impl Detection {
         Ok((cls, args))
     }
 
-    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<PyObject> {
+    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<Py<PyAny>> {
         let py = other.py();
         if let Ok(o) = other.extract::<PyRef<'_, Detection>>() {
             let eq = self.label_ref() == o.label_ref()
@@ -639,7 +639,7 @@ fn push_py_str_lossy(ps: &Bound<'_, PyString>, flat: &mut Vec<u8>) -> PyResult<(
         return Ok(());
     }
     let encoded = ps.call_method1("encode", ("utf-8", "replace"))?;
-    let bytes = encoded.downcast::<PyBytes>()?;
+    let bytes = encoded.cast::<PyBytes>()?;
     flat.extend_from_slice(bytes.as_bytes());
     Ok(())
 }
@@ -651,18 +651,18 @@ fn pack_py_texts(texts: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<usize>)> {
     let mut offsets = Vec::with_capacity(hint + 1);
     offsets.push(0);
 
-    if let Ok(list) = texts.downcast::<PyList>() {
+    if let Ok(list) = texts.cast::<PyList>() {
         for item in list.iter() {
             let ps = item
-                .downcast::<PyString>()
+                .cast::<PyString>()
                 .map_err(|_| PyTypeError::new_err("detect_batch expects strings"))?;
             push_py_str_lossy(ps, &mut flat)?;
             offsets.push(flat.len());
         }
-    } else if let Ok(tup) = texts.downcast::<PyTuple>() {
+    } else if let Ok(tup) = texts.cast::<PyTuple>() {
         for item in tup.iter() {
             let ps = item
-                .downcast::<PyString>()
+                .cast::<PyString>()
                 .map_err(|_| PyTypeError::new_err("detect_batch expects strings"))?;
             push_py_str_lossy(ps, &mut flat)?;
             offsets.push(flat.len());
@@ -671,7 +671,7 @@ fn pack_py_texts(texts: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<usize>)> {
         for item in texts.try_iter()? {
             let item = item?;
             let ps = item
-                .downcast::<PyString>()
+                .cast::<PyString>()
                 .map_err(|_| PyTypeError::new_err("detect_batch expects strings"))?;
             push_py_str_lossy(ps, &mut flat)?;
             offsets.push(flat.len());
@@ -777,7 +777,7 @@ impl NativeEngine {
             return Vec::new();
         }
         let use_parallel = n >= 64 || (m != InferenceMode::Fast && n >= 16);
-        py.allow_threads(|| {
+        py.detach(|| {
             if use_parallel {
                 (0..n)
                     .into_par_iter()
@@ -820,7 +820,7 @@ impl NativeEngine {
     #[new]
     fn new(py: Python<'_>, bundle_path: PathBuf) -> PyResult<Self> {
         let inner = py
-            .allow_threads(|| LectEngine::open(&bundle_path))
+            .detach(|| LectEngine::open(&bundle_path))
             .map_err(PyValueError::new_err)?;
         let meta: Vec<PyLabelMeta> = inner
             .labels()
@@ -1006,7 +1006,7 @@ fn normalize_homoglyphs_py(text: &str) -> String {
 /// Fast batch 50-dim struct feature extractor for online dynamic cropping during training.
 #[pyfunction]
 fn extract_struct_batch_py(py: Python<'_>, texts: Vec<String>) -> Vec<Vec<f32>> {
-    py.allow_threads(|| {
+    py.detach(|| {
         let mut ws = features::FeatureWorkspace::default();
         let mut hbuf = String::new();
         let mut hchars = Vec::new();

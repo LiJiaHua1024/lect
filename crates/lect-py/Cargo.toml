@@ -15,5 +15,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 lect = { path = "../lect" }
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
 rayon = "1.10"
