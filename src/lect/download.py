@@ -6,6 +6,8 @@ import hashlib
 import os
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +21,18 @@ HF_REPO_ID = "LiJiaHua1024/lect"
 GITHUB_REPO = "LiJiaHua1024/lect"
 RELEASE_TAG = "v0.4.0"
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
+_TARGET_LOCKS_GUARD = threading.Lock()
+_TARGET_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _lock_for_target(path: Path) -> threading.Lock:
+    key = path.resolve()
+    with _TARGET_LOCKS_GUARD:
+        lock = _TARGET_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _TARGET_LOCKS[key] = lock
+        return lock
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +122,39 @@ def _verify_file_integrity(
             )
 
 
+def _replace_with_retry(
+    tmp_path: Path,
+    dest: Path,
+    *,
+    expected_size: int | None,
+    expected_sha256: str | None,
+) -> bool:
+    """Atomically replace `dest` with `tmp_path`, tolerating transient Windows sharing locks.
+
+    Returns True if `tmp_path` was moved to `dest`, False if an identical verified `dest`
+    already won the race (caller should unlink `tmp_path`).
+    """
+    last_err: PermissionError | None = None
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, dest)
+            return True
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.02 * (attempt + 1))
+            try:
+                if (
+                    dest.is_file()
+                    and (expected_size is None or dest.stat().st_size == expected_size)
+                    and (expected_sha256 is None or _sha256_file(dest) == expected_sha256.lower())
+                ):
+                    return False
+            except OSError:
+                continue
+    assert last_err is not None
+    raise last_err
+
+
 def _stream_download(
     url: str,
     dest: Path,
@@ -170,17 +217,13 @@ def _stream_download(
             raise ValueError(
                 f"SHA-256 checksum mismatch for {dest.name}: expected {expected_sha256.lower()}, got {digest}"
             )
-        try:
-            os.replace(tmp_path, dest)
+        if _replace_with_retry(
+            tmp_path,
+            dest,
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
+        ):
             tmp_path = None
-        except PermissionError:
-            if (
-                dest.is_file()
-                and (expected_size is None or dest.stat().st_size == expected_size)
-                and (expected_sha256 is None or _sha256_file(dest) == expected_sha256.lower())
-            ):
-                return
-            raise
     finally:
         if tmp_path is not None and tmp_path.exists():
             try:
@@ -206,31 +249,32 @@ def download_model(
     target_dir = Path(dest_dir) if dest_dir is not None else cache_dir()
     target_path = target_dir / spec.filename
 
-    if target_path.is_file() and not force:
-        if not verify:
-            return target_path
-        if target_path.stat().st_size == spec.size_bytes and _sha256_file(target_path) == spec.sha256:
-            return target_path
+    with _lock_for_target(target_path):
+        if target_path.is_file() and not force:
+            if not verify:
+                return target_path
+            if target_path.stat().st_size == spec.size_bytes and _sha256_file(target_path) == spec.sha256:
+                return target_path
 
-    urls = mirror_urls if mirror_urls is not None else build_mirror_urls(spec.filename)
-    errors: list[str] = []
-    for url in urls:
-        try:
-            _stream_download(
-                url,
-                target_path,
-                spec.sha256 if verify else None,
-                expected_size=spec.size_bytes if verify else None,
-                max_bytes=spec.size_bytes,
-                timeout=timeout,
-                show_progress=show_progress,
-            )
-            return target_path
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            errors.append(f"{url} -> {exc}")
+        urls = mirror_urls if mirror_urls is not None else build_mirror_urls(spec.filename)
+        errors: list[str] = []
+        for url in urls:
+            try:
+                _stream_download(
+                    url,
+                    target_path,
+                    spec.sha256 if verify else None,
+                    expected_size=spec.size_bytes if verify else None,
+                    max_bytes=spec.size_bytes,
+                    timeout=timeout,
+                    show_progress=show_progress,
+                )
+                return target_path
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                errors.append(f"{url} -> {exc}")
 
-    detail = "\n  - ".join(errors)
-    raise RuntimeError(
-        f"Failed to download lect model bundle '{spec.filename}' from all mirrors:\n  - {detail}\n"
-        "You can set HF_ENDPOINT, LECT_MIRROR_URLS, or point LECT_MODEL_PATH to a local .lect file."
-    )
+        detail = "\n  - ".join(errors)
+        raise RuntimeError(
+            f"Failed to download lect model bundle '{spec.filename}' from all mirrors:\n  - {detail}\n"
+            "You can set HF_ENDPOINT, LECT_MIRROR_URLS, or point LECT_MODEL_PATH to a local .lect file."
+        )
