@@ -63,25 +63,6 @@ def _fuse_probs_with_noise(
         zxx_share = 0.85
     out[zxx_i] = fused_noise * zxx_share
     out[und_i] = fused_noise * (1.0 - zxx_share)
-    # Phase 6 / v0.3.0 Scale v4 checkpoints (53.8k Gemini v0.2+v0.3 + 1M-bucket S1 + 3-block S2)
-    s1_v4 = V4_CKPT_DIR / "v4_stage1_hash_int8.npz"
-    s2_v4 = V4_CKPT_DIR / "v4_stage2_cnn.pt"
-    if s1_v4.exists():
-        out.append(LectHashInt8Adapter("lect_v4_stage1_int8", s1_v4))
-    if s2_v4.exists():
-        out.append(LectTorchAdapter("lect_v4_stage2_cnn", s2_v4, "lect_v4_stage2_cnn (ByteCNN v4 3-Block DualHead, 122 langs)", noise_alpha=0.45))
-    if s1_v4.exists() and s2_v4.exists():
-        out.append(
-            LectCascadeAdapter(
-                "lect_v4_cascade",
-                s1_v4,
-                s2_v4,
-                config_json=V4_CKPT_DIR / "cascade_v4_config.json",
-                display_name="lect_v4_cascade (Stage1 1M INT8 -> Stage2 3-Block CNN v0.3)",
-                default_s1_weight=0.70,
-                default_noise_alpha=0.45,
-            )
-        )
     return out
 
 

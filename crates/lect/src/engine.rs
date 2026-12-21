@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bundle::LectBundle;
+use crate::casefold::is_py_whitespace;
 use crate::features::{
     D_STRUCT, DEFAULT_MAX_HASHES, FeatureWorkspace, extract_hash_ids_into,
     extract_struct_features, extract_var_byte_ids_into, looks_like_clean_prose,
@@ -27,6 +28,46 @@ struct ThreadWorkspace {
     logits2: Vec<f32>,
     probs: Vec<f32>,
     order_scratch: Vec<(usize, f32)>,
+    cand_valid: Vec<usize>,
+    cand_seen: Vec<u32>,
+    cand_gen: u32,
+    sub_logits: Vec<f32>,
+    sub_probs: Vec<f32>,
+}
+
+impl ThreadWorkspace {
+    fn shrink_if_oversized(&mut self) {
+        const LIMIT: usize = 65_536;
+        const TARGET: usize = 4_096;
+        if self.homoglyph_buf.capacity() > LIMIT {
+            self.homoglyph_buf.clear();
+            self.homoglyph_buf.shrink_to(TARGET);
+        }
+        if self.homoglyph_chars.capacity() > LIMIT {
+            self.homoglyph_chars.clear();
+            self.homoglyph_chars.shrink_to(TARGET);
+        }
+        self.feat.shrink_if_oversized();
+    }
+
+    fn collect_unique_cands(&mut self, cands: &[usize], num_classes: usize) {
+        self.cand_valid.clear();
+        if self.cand_seen.len() < num_classes {
+            self.cand_seen.resize(num_classes, 0);
+        }
+        self.cand_gen = self.cand_gen.wrapping_add(1);
+        if self.cand_gen == 0 {
+            self.cand_seen.fill(0);
+            self.cand_gen = 1;
+        }
+        let gen_id = self.cand_gen;
+        for &idx in cands {
+            if idx < num_classes && self.cand_seen[idx] != gen_id {
+                self.cand_seen[idx] = gen_id;
+                self.cand_valid.push(idx);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -236,14 +277,19 @@ impl LectEngine {
         let (st_feats, char_len) = extract_struct_features(clean_text, &mut ws.feat);
 
         // Stage2-only diagnostic mode
-        if mode == InferenceMode::Stage2Only
-            && let Some(s2) = &self.s2
-        {
-            self.stage2_calls.fetch_add(1, Ordering::Relaxed);
-            extract_var_byte_ids_into(clean_text, s2.max_bytes, &mut ws.feat);
-            let np = s2.forward(&self.bundle, &ws.feat.byte_ids, &st_feats, &mut ws.s2, &mut ws.logits1);
-            let rel_th = h.stage2.as_ref().map(|m| m.rel_thresh).unwrap_or(h.stage1.rel_thresh);
-            return (rel_th, np, true, false);
+        if mode == InferenceMode::Stage2Only {
+            if let Some(s2) = &self.s2 {
+                self.stage2_calls.fetch_add(1, Ordering::Relaxed);
+                extract_var_byte_ids_into(clean_text, s2.max_bytes, &mut ws.feat);
+                let np =
+                    s2.forward(&self.bundle, &ws.feat.byte_ids, &st_feats, &mut ws.s2, &mut ws.logits1);
+                let rel_th = h
+                    .stage2
+                    .as_ref()
+                    .map(|m| m.rel_thresh)
+                    .unwrap_or(h.stage1.rel_thresh);
+                return (rel_th, np, true, false);
+            }
         }
 
         // Always compute Stage-1 first
@@ -293,6 +339,39 @@ impl LectEngine {
         (rel_th, noise_p, true, false)
     }
 
+    #[inline]
+    fn pack_indexed(
+        pairs: &[(usize, f32)],
+        top_k: usize,
+        rel_th: f32,
+        used_stage2: bool,
+        force_unreliable: bool,
+        zxx_idx: Option<usize>,
+        und_idx: Option<usize>,
+    ) -> IndexedDetection {
+        let k = top_k.max(1).min(pairs.len());
+        let (best_idx, best_p) = pairs[0];
+        let mut inline = [(0u16, 0.0f32); 8];
+        let extra = if k <= 8 {
+            for (slot, &(idx, p)) in inline.iter_mut().zip(pairs[..k].iter()) {
+                *slot = (idx as u16, p);
+            }
+            None
+        } else {
+            Some(pairs[..k].iter().map(|&(idx, p)| (idx as u16, p)).collect())
+        };
+        let is_special = Some(best_idx) == zxx_idx || Some(best_idx) == und_idx;
+        IndexedDetection {
+            best_idx: best_idx as u16,
+            prob: best_p,
+            is_reliable: !force_unreliable && !is_special && best_p >= rel_th,
+            used_stage2,
+            top_k_len: k.min(8) as u8,
+            top_k_inline: inline,
+            top_k_extra: extra,
+        }
+    }
+
     /// Zero-allocation indexed detection returning `u16` class indices (zero `String`/`Vec` allocs for `top_k <= 8`).
     pub fn detect_indexed(
         &self,
@@ -302,67 +381,160 @@ impl LectEngine {
         candidates: Option<&[usize]>,
         priors: Option<&[(usize, f32)]>,
     ) -> IndexedDetection {
-        TLS_WS.with(|cell| {
+        let n_classes = self.bundle.header.num_classes;
+        let result = TLS_WS.with(|cell| {
             let mut guard = cell.borrow_mut();
             let ws = &mut *guard;
+
+            // Fast abstention on empty / whitespace-only / zero-width-only strings so zero-evidence
+            // inputs never fall through to Stage-1 bucket-0 bias predictions.
+            let clean_check =
+                normalize_homoglyphs_into(text, &mut ws.homoglyph_buf, &mut ws.homoglyph_chars);
+            if clean_check.chars().all(is_py_whitespace) {
+                self.total_calls.fetch_add(1, Ordering::Relaxed);
+                let fallback_idx = self.und_idx.or(self.zxx_idx).unwrap_or(0);
+                if let Some(cands) = candidates {
+                    ws.collect_unique_cands(cands, n_classes);
+                    if ws.cand_valid.is_empty() {
+                        ws.order_scratch.clear();
+                        ws.order_scratch.push((fallback_idx, 0.0f32));
+                        return Self::pack_indexed(
+                            &ws.order_scratch,
+                            top_k,
+                            1.0,
+                            false,
+                            true,
+                            self.zxx_idx,
+                            self.und_idx,
+                        );
+                    }
+                    if let Some(sp_idx) = self
+                        .und_idx
+                        .filter(|i| ws.cand_valid.contains(i))
+                        .or_else(|| self.zxx_idx.filter(|i| ws.cand_valid.contains(i)))
+                    {
+                        ws.order_scratch.clear();
+                        ws.order_scratch.push((sp_idx, 1.0f32));
+                        return Self::pack_indexed(
+                            &ws.order_scratch,
+                            top_k,
+                            1.0,
+                            false,
+                            true,
+                            self.zxx_idx,
+                            self.und_idx,
+                        );
+                    }
+                    let u = 1.0f32 / (ws.cand_valid.len() as f32);
+                    ws.order_scratch.clear();
+                    for &idx in &ws.cand_valid {
+                        ws.order_scratch.push((idx, u));
+                    }
+                    return Self::pack_indexed(
+                        &ws.order_scratch,
+                        top_k,
+                        1.0,
+                        false,
+                        true,
+                        self.zxx_idx,
+                        self.und_idx,
+                    );
+                }
+                ws.order_scratch.clear();
+                ws.order_scratch.push((fallback_idx, 1.0f32));
+                return Self::pack_indexed(
+                    &ws.order_scratch,
+                    top_k,
+                    1.0,
+                    false,
+                    true,
+                    self.zxx_idx,
+                    self.und_idx,
+                );
+            }
+
             let (rel_th, noise_p, used_s2, mut probs_ready) = self.compute_routed(text, mode, ws);
 
-            // Optional log-prior shift (Bayes caller prior)
+            // Optional log-prior shift (Bayes caller prior); ignore any non-finite shifts.
             if let Some(pr_list) = priors {
                 for &(idx, log_p) in pr_list {
-                    if idx < ws.logits1.len() {
+                    if idx < ws.logits1.len() && log_p.is_finite() {
                         ws.logits1[idx] += log_p;
                     }
                 }
                 probs_ready = false;
             }
 
-            // Optional candidate subset filtering
-            if let Some(cands) = candidates
-                && !cands.is_empty()
-            {
-                let mut valid_cands: Vec<usize> = Vec::with_capacity(cands.len());
-                let mut sub_logits: Vec<f32> = Vec::with_capacity(cands.len());
-                for &idx in cands {
-                    if idx < ws.logits1.len() {
-                        valid_cands.push(idx);
-                        sub_logits.push(ws.logits1[idx]);
-                    }
-                }
-                if !valid_cands.is_empty() {
-                    let mut sub_probs = Vec::with_capacity(valid_cands.len());
-                    softmax_into(&sub_logits, &mut sub_probs);
+            // Optional candidate subset filtering (deduplicated, never fail-open to full 122 classes)
+            if let Some(cands) = candidates {
+                ws.collect_unique_cands(cands, ws.logits1.len());
+                if ws.cand_valid.is_empty() {
+                    let fallback_idx = self.und_idx.or(self.zxx_idx).unwrap_or(0);
                     ws.order_scratch.clear();
-                    ws.order_scratch
-                        .extend(valid_cands.into_iter().zip(sub_probs));
-                    ws.order_scratch
-                        .sort_by(|a, b| b.1.total_cmp(&a.1));
-                    let k = top_k.max(1).min(ws.order_scratch.len());
-                    let (best_idx, best_p) = ws.order_scratch[0];
-                    let mut inline = [(0u16, 0.0f32); 8];
-                    let extra = if k <= 8 {
-                        for (slot, &(idx, p)) in inline.iter_mut().zip(ws.order_scratch[..k].iter()) {
-                            *slot = (idx as u16, p);
-                        }
-                        None
-                    } else {
-                        Some(
-                            ws.order_scratch[..k]
-                                .iter()
-                                .map(|&(idx, p)| (idx as u16, p))
-                                .collect(),
-                        )
-                    };
-                    return IndexedDetection {
-                        best_idx: best_idx as u16,
-                        prob: best_p,
-                        is_reliable: best_p >= rel_th,
-                        used_stage2: used_s2,
-                        top_k_len: k.min(8) as u8,
-                        top_k_inline: inline,
-                        top_k_extra: extra,
-                    };
+                    ws.order_scratch.push((fallback_idx, 0.0f32));
+                    return Self::pack_indexed(
+                        &ws.order_scratch,
+                        top_k,
+                        rel_th,
+                        used_s2,
+                        true,
+                        self.zxx_idx,
+                        self.und_idx,
+                    );
                 }
+
+                let has_special_cand = ws
+                    .cand_valid
+                    .iter()
+                    .any(|&i| Some(i) == self.zxx_idx || Some(i) == self.und_idx);
+
+                ws.order_scratch.clear();
+                if let (Some(np), true) = (noise_p, has_special_cand) {
+                    if !probs_ready {
+                        softmax_into(&ws.logits1, &mut ws.probs);
+                    }
+                    // Stage2Only diagnostic mode has no Stage-1 logits; use a balanced 0.50 blend.
+                    let na = if mode == InferenceMode::Stage2Only {
+                        0.50
+                    } else {
+                        self.bundle.header.cascade.noise_alpha
+                    };
+                    self.fuse_noise_inplace(&mut ws.probs, np, na);
+                    let mut sum = 0.0f32;
+                    for &idx in &ws.cand_valid {
+                        sum += ws.probs[idx];
+                    }
+                    if sum > 0.0 && sum.is_finite() {
+                        let inv = 1.0f32 / sum;
+                        for &idx in &ws.cand_valid {
+                            ws.order_scratch.push((idx, ws.probs[idx] * inv));
+                        }
+                    } else {
+                        let u = 1.0f32 / (ws.cand_valid.len() as f32);
+                        for &idx in &ws.cand_valid {
+                            ws.order_scratch.push((idx, u));
+                        }
+                    }
+                } else {
+                    ws.sub_logits.clear();
+                    for &idx in &ws.cand_valid {
+                        ws.sub_logits.push(ws.logits1[idx]);
+                    }
+                    softmax_into(&ws.sub_logits, &mut ws.sub_probs);
+                    ws.order_scratch
+                        .extend(ws.cand_valid.iter().copied().zip(ws.sub_probs.iter().copied()));
+                }
+
+                ws.order_scratch.sort_by(|a, b| b.1.total_cmp(&a.1));
+                return Self::pack_indexed(
+                    &ws.order_scratch,
+                    top_k,
+                    rel_th,
+                    used_s2,
+                    false,
+                    self.zxx_idx,
+                    self.und_idx,
+                );
             }
 
             // Full 122-class softmax (reuses ws.probs when Auto early-exit already computed it!)
@@ -370,6 +542,7 @@ impl LectEngine {
                 softmax_into(&ws.logits1, &mut ws.probs);
             }
             if let Some(np) = noise_p {
+                // Stage2Only diagnostic mode has no Stage-1 logits; use a balanced 0.50 blend.
                 let na = if mode == InferenceMode::Stage2Only {
                     0.50
                 } else {
@@ -420,7 +593,14 @@ impl LectEngine {
                 top_k_inline: inline,
                 top_k_extra: extra,
             }
-        })
+        });
+
+        if text.len() > 16_384 {
+            TLS_WS.with(|cell| {
+                cell.borrow_mut().shrink_if_oversized();
+            });
+        }
+        result
     }
 
     #[allow(dead_code)]

@@ -4,7 +4,23 @@ All notable changes to `lect` are documented in this file.
 
 ## [Unreleased]
 
-- Serialize concurrent in-process model downloads per target path and add transient Windows file-replace retry in `src/lect/download.py`.
+## [0.4.3] - 2026-12-21
+
+### Fixed
+- Abstain cleanly (`und_Zyyy`, `is_noise=True`, `is_reliable=False`) on empty, whitespace-only, and zero-width-only inputs instead of falling through to Stage-1 bucket-0 bias predictions.
+- Reject empty or unresolvable non-`None` `candidates` with `ValueError` in Python/PyO3 (and abstain instead of failing open in Rust), deduplicate candidate indices in-place, apply Stage-2 noise fusion when noise labels are included in `candidates`, and never mark `zxx_Zxxx`/`und_Zyyy` as `is_reliable=True`.
+- Add general BCP-47 subtag resolution (`en-US`, `pt-BR`, `ja-JP`, `zh-Hant-TW`, `sr-Latn`) across Rust and Python, add missing ISO 639-1 mappings `jav -> jv` and `tso -> ts`, and correct legacy alias `jw` from `ind_Latn` to `jav_Latn`.
+- Reject non-finite (`inf`/`nan`) prior weights across Python, PyO3, and Rust, and raise `ValueError` when requesting `mode="stage2"` on a Stage-1-only (`fast`) bundle.
+- Replace `let-chains` in `crates/lect/src/engine.rs` so `crates/lect` builds on the declared MSRV (`rust-version = "1.85"`), add header format/version/range/overflow bounds in `bundle.rs`/`stage1.rs`/`stage2.rs`, and shrink oversized TLS scratch buffers after very large inputs.
+- Remove stray copy-paste code in `train/eval_adapter.py` and remove a hardcoded local path default in `train/train_teacher_kd.py`.
+
+### Security & Reliability
+- Validate `http`/`https` schemes across every HTTP redirect hop in `src/lect/download.py`, catch `http.client.HTTPException` (`IncompleteRead`) during mirror fallback, tighten `_replace_with_retry` when `verify=False`, serialize concurrent downloads across processes with an adjacent lock file, and use weak-referenced per-target thread locks.
+- Enforce explicit `expected_sha256` pinning even when `verify=False`, and return non-zero exit codes from `lect info --model <missing>`.
+- Scope `contents: write` and `id-token: write` permissions in `.github/workflows/release.yml` strictly to publish jobs, and cache/download `lect_v04.lect` in `.github/workflows/ci.yml` so live inference tests run on every CI build.
+
+### Added
+- Add PEP 484 type stubs (`src/lect/_core.pyi`), `pickle` support for `Detection` and `Candidate`, lone UTF-16 surrogate tolerance in Python bindings, `variant` selection in `Detector.__init__`, batched CLI stdin processing with `BrokenPipeError` handling, and `SECURITY.md`.
 
 ## [0.4.2] - 2026-12-21
 
@@ -59,7 +75,8 @@ All notable changes to `lect` are documented in this file.
 - Support 122 classes (95 native languages/scripts, 25 informal romanizations, plus `zxx_Zxxx` and `und_Zyyy` abstention) via an orthogonal two-stage cascade (`Stage-1 HashLinear -> Stage-2 LayerNorm ByteCNN`).
 - Provide `detect()`, `detect_top_k()`, `detect_batch()`, `Detector`, BCP-47/alias candidate & prior routing, CLI (`lect`, `lect download`, `lect info`, `lect languages`), and dual-mirror SHA-256 model downloads.
 
-[Unreleased]: https://github.com/LiJiaHua1024/lect/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/LiJiaHua1024/lect/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/LiJiaHua1024/lect/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/LiJiaHua1024/lect/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/LiJiaHua1024/lect/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/LiJiaHua1024/lect/compare/v0.3.0...v0.4.0

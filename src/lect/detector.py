@@ -34,8 +34,9 @@ def resolve_model_path(
     """Locate a `.lect` model bundle across explicit arg, env var, package dir, and cache.
 
     Auto-discovered official bundles (package dir and `cache_dir()`) are verified against the
-    pinned SHA-256 digest and byte size when `verify=True` (default). Ambient current working
-    directory discovery is intentionally disabled.
+    pinned SHA-256 digest and byte size when `verify=True` (default). Passing `expected_sha256`
+    always enforces SHA-256 verification on both explicit and auto-discovered paths. Ambient
+    current working directory discovery (`./models/`) is intentionally disabled.
     """
     if variant not in MODEL_SPECS:
         raise ValueError(f"Unknown model variant {variant!r}; expected one of {sorted(MODEL_SPECS)}")
@@ -65,6 +66,7 @@ def resolve_model_path(
         search_list.append(pkg_dir.parents[1] / "models" / fname)
     search_list.append(cache_dir() / fname)
 
+    should_verify = verify or (expected_sha256 is not None)
     target_sha = expected_sha256 or spec.sha256
     target_size = None if expected_sha256 is not None else spec.size_bytes
     integrity_errors: list[str] = []
@@ -72,7 +74,7 @@ def resolve_model_path(
     for cand in search_list:
         if not cand.is_file():
             continue
-        if not verify:
+        if not should_verify:
             return cand
         try:
             _verify_file_integrity(cand, expected_sha256=target_sha, expected_size=target_size)
@@ -104,6 +106,7 @@ class Detector:
         self,
         model_path: str | os.PathLike[str] | None = None,
         *,
+        variant: ModelVariant = "default",
         mode: Mode = "auto",
         auto_download: bool = True,
         verify: bool = True,
@@ -111,6 +114,7 @@ class Detector:
     ) -> None:
         self._path = resolve_model_path(
             model_path,
+            variant=variant,
             auto_download=auto_download,
             verify=verify,
             expected_sha256=expected_sha256,
@@ -149,6 +153,24 @@ class Detector:
         tot = self.total_calls
         return (self.stage2_calls / tot) if tot > 0 else 0.0
 
+    def _prepare_constraints(
+        self,
+        candidates: Sequence[str] | None,
+        priors: Mapping[str, float] | None,
+    ) -> tuple[list[str] | None, dict[str, float] | None]:
+        cands: list[str] | None = None
+        if candidates is not None:
+            cand_list = list(candidates)
+            if not cand_list:
+                raise ValueError("candidates must be non-empty when specified; pass None for unrestricted detection")
+            cands = self._resolver.resolve_candidates(cand_list)
+            if not cands:
+                raise ValueError(
+                    f"None of the provided candidates matched supported model labels: {cand_list!r}"
+                )
+        pr = self._resolver.resolve_priors(priors) if priors is not None else None
+        return cands, pr
+
     def detect(
         self,
         text: str,
@@ -158,12 +180,16 @@ class Detector:
         candidates: Sequence[str] | None = None,
         priors: Mapping[str, float] | None = None,
     ) -> Detection:
-        """Identify the language/script of `text`."""
+        """Identify the language/script of `text`.
+
+        When `candidates` is provided, prediction is restricted to that closed set (raise
+        `ValueError` if empty or no candidate resolves). Include `"zxx_Zxxx"` or `"und_Zyyy"`
+        in `candidates` if you also want noise abstention within a restricted candidate set.
+        """
         m = mode or self._default_mode
         if candidates is None and priors is None:
             return self._engine.detect_obj(text, m, top_k)
-        cands = self._resolver.resolve_candidates(candidates) if candidates is not None else None
-        pr = self._resolver.resolve_priors(priors) if priors is not None else None
+        cands, pr = self._prepare_constraints(candidates, priors)
         return self._engine.detect_obj(text, m, top_k, cands, pr)
 
     def detect_top_k(
@@ -191,8 +217,7 @@ class Detector:
         m = mode or self._default_mode
         if candidates is None and priors is None:
             return self._engine.detect_batch_obj(texts, m, top_k)
-        cands = self._resolver.resolve_candidates(candidates) if candidates is not None else None
-        pr = self._resolver.resolve_priors(priors) if priors is not None else None
+        cands, pr = self._prepare_constraints(candidates, priors)
         return self._engine.detect_batch_obj(texts, m, top_k, cands, pr)
 
 

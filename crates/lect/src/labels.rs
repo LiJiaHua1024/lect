@@ -86,6 +86,7 @@ const ISO3_TO_1: &[(&str, &str)] = &[
     ("ind", "id"),
     ("isl", "is"),
     ("ita", "it"),
+    ("jav", "jv"),
     ("jpn", "ja"),
     ("kan", "kn"),
     ("kat", "ka"),
@@ -133,6 +134,7 @@ const ISO3_TO_1: &[(&str, &str)] = &[
     ("tgl", "tl"),
     ("tha", "th"),
     ("tsn", "tn"),
+    ("tso", "ts"),
     ("tur", "tr"),
     ("ukr", "uk"),
     ("urd", "ur"),
@@ -181,9 +183,36 @@ fn friendly_aliases(key: &str) -> Option<&'static [&'static str]> {
         "sr" | "srp" => Some(&["srp_Cyrl", "srp_Latn"]),
         "fil" | "tl" => Some(&["tgl_Latn"]),
         "iw" => Some(&["heb_Hebr"]),
-        "in" | "jw" => Some(&["ind_Latn"]),
+        "in" => Some(&["ind_Latn"]),
+        "jw" => Some(&["jav_Latn"]),
         _ => None,
     }
+}
+
+fn primary_to_lang3(primary: &str) -> &str {
+    match primary {
+        "cmn" => "zho",
+        "arb" => "ara",
+        "pes" => "fas",
+        "zsm" => "msa",
+        "fil" => "tgl",
+        "iw" => "heb",
+        "in" => "ind",
+        "jw" => "jav",
+        other => iso639_1_to_3(other).unwrap_or(other),
+    }
+}
+
+fn is_valid_bcp47_tail(parts: &[&str]) -> bool {
+    parts.iter().all(|p| {
+        let b = p.as_bytes();
+        // 2-letter region (US), 3-digit UN M.49 region (419), 4-letter script (Latn),
+        // or 5..=8 alphanumeric variant subtag.
+        (b.len() == 2 && b.iter().all(u8::is_ascii_alphabetic))
+            || (b.len() == 3 && b.iter().all(u8::is_ascii_digit))
+            || (b.len() == 4 && b.iter().all(u8::is_ascii_alphabetic))
+            || ((5..=8).contains(&b.len()) && b.iter().all(u8::is_ascii_alphanumeric))
+    })
 }
 
 /// Resolves ISO 639-1, ISO 639-3, BCP-47, and friendly aliases to canonical model labels.
@@ -225,6 +254,9 @@ impl LabelResolver {
     /// Resolve a single caller code or alias to zero or more model class indices.
     pub fn resolve_one_indices(&self, key: &str) -> Vec<usize> {
         let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
         let norm = trimmed.replace('-', "_");
         let low = norm.to_ascii_lowercase();
         if let Some(&idx) = self.exact.get(&low) {
@@ -237,7 +269,45 @@ impl LabelResolver {
                 .filter_map(|t| self.exact.get(&t.to_ascii_lowercase()).copied())
                 .collect();
         }
-        let lang3 = iso639_1_to_3(&low).unwrap_or(&low);
+        // General BCP-47 subtag resolution (e.g. "en-US", "pt-BR", "sr-Latn", "zh-Hant-TW", "ja-JP")
+        if bcp.contains('-') {
+            let parts: Vec<&str> = bcp.split('-').collect();
+            if parts.len() >= 2 && is_valid_bcp47_tail(&parts[1..]) {
+                let primary = parts[0];
+                let lang3 = primary_to_lang3(primary);
+                // Explicit 4-letter script subtag takes priority (e.g. "zh-Hant-TW", "sr-Latn")
+                if parts[1].len() == 4 && parts[1].bytes().all(|b| b.is_ascii_alphabetic()) {
+                    let exact_key = format!("{lang3}_{}", parts[1]);
+                    if let Some(&idx) = self.exact.get(&exact_key) {
+                        return vec![idx];
+                    }
+                    return Vec::new();
+                }
+                // Check `<primary>-<second>` alias (e.g. "zh-TW" with extra subtag)
+                let pair = format!("{primary}-{}", parts[1]);
+                if let Some(targets) = friendly_aliases(&pair) {
+                    return targets
+                        .iter()
+                        .filter_map(|t| self.exact.get(&t.to_ascii_lowercase()).copied())
+                        .collect();
+                }
+                // Fall back to primary language (native scripts preferred)
+                if let Some(targets) = friendly_aliases(primary) {
+                    return targets
+                        .iter()
+                        .filter_map(|t| self.exact.get(&t.to_ascii_lowercase()).copied())
+                        .collect();
+                }
+                if let Some(native) = self.native_by_lang3.get(lang3) {
+                    return native.clone();
+                }
+                if let Some(all) = self.by_lang3.get(lang3) {
+                    return all.clone();
+                }
+            }
+            return Vec::new();
+        }
+        let lang3 = primary_to_lang3(&low);
         if let Some(native) = self.native_by_lang3.get(lang3) {
             return native.clone();
         }
@@ -290,7 +360,15 @@ impl LabelResolver {
         }
         let mut out: Vec<(usize, f32)> = acc
             .into_iter()
-            .filter_map(|(idx, w)| if w > 0.0 { Some((idx, w.ln())) } else { None })
+            .filter_map(|(idx, w)| {
+                if w > 0.0 && w.is_finite() {
+                    let lw = w.ln();
+                    if lw.is_finite() {
+                        return Some((idx, lw));
+                    }
+                }
+                None
+            })
             .collect();
         out.sort_unstable_by_key(|&(idx, _)| idx);
         out

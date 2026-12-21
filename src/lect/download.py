@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import http.client
 import os
 import sys
 import tempfile
@@ -11,9 +13,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+
+from lect._version import __version__
 
 ModelVariant = Literal["default", "fast"]
 
@@ -21,18 +27,70 @@ HF_REPO_ID = "LiJiaHua1024/lect"
 GITHUB_REPO = "LiJiaHua1024/lect"
 RELEASE_TAG = "v0.4.0"
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
+
+
+class _TargetLock:
+    """Weak-referenceable lock wrapper so ephemeral download targets do not leak memory."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
 _TARGET_LOCKS_GUARD = threading.Lock()
-_TARGET_LOCKS: dict[Path, threading.Lock] = {}
+_TARGET_LOCKS: weakref.WeakValueDictionary[Path, _TargetLock] = weakref.WeakValueDictionary()
 
 
-def _lock_for_target(path: Path) -> threading.Lock:
+def _lock_for_target(path: Path) -> _TargetLock:
     key = path.resolve()
     with _TARGET_LOCKS_GUARD:
-        lock = _TARGET_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _TARGET_LOCKS[key] = lock
-        return lock
+        holder = _TARGET_LOCKS.get(key)
+        if holder is None:
+            holder = _TargetLock()
+            _TARGET_LOCKS[key] = holder
+        return holder
+
+
+@contextlib.contextmanager
+def _process_file_lock(target_path: Path) -> Iterator[None]:
+    """Serialize concurrent downloads across processes using an adjacent `.lock` file."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target_path.with_name(f".{target_path.name}.lock")
+    fh = lock_path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            if fh.tell() == 0 and lock_path.stat().st_size == 0:
+                fh.write(b"\0")
+                fh.flush()
+            fh.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +158,26 @@ def _validate_url(url: str) -> None:
         raise ValueError(f"Unsupported download URL (expected http/https): {url!r}")
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every HTTP redirect target against the allowed URL scheme policy."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
 def _verify_file_integrity(
     path: Path,
     *,
@@ -131,8 +209,8 @@ def _replace_with_retry(
 ) -> bool:
     """Atomically replace `dest` with `tmp_path`, tolerating transient Windows sharing locks.
 
-    Returns True if `tmp_path` was moved to `dest`, False if an identical verified `dest`
-    already won the race (caller should unlink `tmp_path`).
+    Returns True if `tmp_path` was moved to `dest`, False only if an identical SHA-256-verified
+    `dest` already won the race (caller should unlink `tmp_path`).
     """
     last_err: PermissionError | None = None
     for attempt in range(5):
@@ -142,15 +220,16 @@ def _replace_with_retry(
         except PermissionError as exc:
             last_err = exc
             time.sleep(0.02 * (attempt + 1))
-            try:
-                if (
-                    dest.is_file()
-                    and (expected_size is None or dest.stat().st_size == expected_size)
-                    and (expected_sha256 is None or _sha256_file(dest) == expected_sha256.lower())
-                ):
-                    return False
-            except OSError:
-                continue
+            if expected_sha256 is not None:
+                try:
+                    if (
+                        dest.is_file()
+                        and (expected_size is None or dest.stat().st_size == expected_size)
+                        and _sha256_file(dest) == expected_sha256.lower()
+                    ):
+                        return False
+                except OSError:
+                    continue
     assert last_err is not None
     raise last_err
 
@@ -169,7 +248,7 @@ def _stream_download(
     dest.parent.mkdir(parents=True, exist_ok=True)
     limit = max_bytes if max_bytes is not None else expected_size
     tmp_path: Path | None = None
-    req = urllib.request.Request(url, headers={"User-Agent": "lect/0.4.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": f"lect/{__version__}"})
     h = hashlib.sha256()
     downloaded = 0
     try:
@@ -181,7 +260,10 @@ def _stream_download(
             delete=False,
         ) as out_fh:
             tmp_path = Path(out_fh.name)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _HTTP_OPENER.open(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+                if final_url:
+                    _validate_url(final_url)
                 raw_len = resp.headers.get("Content-Length")
                 total = int(raw_len) if (raw_len and raw_len.isdigit()) else 0
                 if limit is not None and total > limit:
@@ -226,10 +308,8 @@ def _stream_download(
             tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink()
-            except OSError:
-                pass
 
 
 def download_model(
@@ -249,7 +329,8 @@ def download_model(
     target_dir = Path(dest_dir) if dest_dir is not None else cache_dir()
     target_path = target_dir / spec.filename
 
-    with _lock_for_target(target_path):
+    holder = _lock_for_target(target_path)
+    with holder.lock, _process_file_lock(target_path):
         if target_path.is_file() and not force:
             if not verify:
                 return target_path
@@ -270,7 +351,7 @@ def download_model(
                     show_progress=show_progress,
                 )
                 return target_path
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
                 errors.append(f"{url} -> {exc}")
 
         detail = "\n  - ".join(errors)

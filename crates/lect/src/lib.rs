@@ -233,6 +233,10 @@ pub struct Detector {
 
 impl Detector {
     /// Load a `.lect` model bundle from disk using zero-copy `mmap`.
+    ///
+    /// The underlying file must remain immutable (not truncated or modified in place) for the
+    /// lifetime of this `Detector`. If the file may be mutated externally, load bytes into memory
+    /// and call [`Detector::from_bytes`] instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         let engine = LectEngine::open(path.as_ref()).map_err(Error::Bundle)?;
@@ -452,25 +456,37 @@ mod tests {
     #[test]
     fn resolver_handles_bcp47_and_friendly_aliases() {
         let supported: Vec<String> = [
-            "eng_Latn", "fra_Latn", "deu_Latn", "zho_Hans", "zho_Hant", "yue_Hant", "zho_Latn",
-            "jpn_Jpan", "jpn_Latn", "nob_Latn", "nno_Latn", "tgl_Latn", "zxx_Zxxx",
+            "eng_Latn", "fra_Latn", "deu_Latn", "por_Latn", "ind_Latn", "jav_Latn", "tso_Latn",
+            "zho_Hans", "zho_Hant", "yue_Hant", "zho_Latn", "jpn_Jpan", "jpn_Latn",
+            "nob_Latn", "nno_Latn", "srp_Cyrl", "srp_Latn", "tgl_Latn", "zxx_Zxxx", "und_Zyyy",
         ]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
         let r = LabelResolver::new(&supported);
         assert_eq!(r.resolve_one("en"), vec!["eng_Latn"]);
+        assert_eq!(r.resolve_one("en-US"), vec!["eng_Latn"]);
+        assert_eq!(r.resolve_one("pt-BR"), vec!["por_Latn"]);
         assert_eq!(r.resolve_one("ja"), vec!["jpn_Jpan"]);
+        assert_eq!(r.resolve_one("ja-JP"), vec!["jpn_Jpan"]);
+        assert_eq!(r.resolve_one("zh-Hant-TW"), vec!["zho_Hant"]);
+        assert_eq!(r.resolve_one("sr-Latn"), vec!["srp_Latn"]);
+        assert_eq!(r.resolve_one("sr-Cyrl-RS"), vec!["srp_Cyrl"]);
+        assert_eq!(r.resolve_one("jv"), vec!["jav_Latn"]);
+        assert_eq!(r.resolve_one("jw"), vec!["jav_Latn"]);
+        assert_eq!(r.resolve_one("in"), vec!["ind_Latn"]);
+        assert_eq!(r.resolve_one("ts"), vec!["tso_Latn"]);
         assert_eq!(r.resolve_one("romaji"), vec!["jpn_Latn"]);
         assert_eq!(r.resolve_one("pinyin"), vec!["zho_Latn"]);
         assert_eq!(r.resolve_one("zh-HK"), vec!["zho_Hant", "yue_Hant"]);
         assert_eq!(r.resolve_one("no"), vec!["nob_Latn", "nno_Latn"]);
         assert_eq!(r.resolve_one("fil"), vec!["tgl_Latn"]);
+        assert!(r.resolve_one("en-invalidlongtail").is_empty());
 
         let cands = r.resolve_candidate_indices(&["en", "fr", "en"]);
         assert_eq!(cands.len(), 2);
 
-        let priors = r.resolve_prior_log_weights(&[("no", 1.0)]);
+        let priors = r.resolve_prior_log_weights(&[("no", 1.0), ("en", f32::INFINITY), ("fr", f32::NAN)]);
         assert_eq!(priors.len(), 2);
         assert!((priors[0].1 - 0.5f32.ln()).abs() < 1e-6);
     }
@@ -569,6 +585,22 @@ mod tests {
         let mut bad_s2_flag = base(2, vec!["eng_Latn", "fra_Latn"], 4, 8 * 20 * 4, 1.0);
         bad_s2_flag["has_stage2"] = serde_json::json!(true);
         assert!(Detector::from_bytes(&build_synthetic_bundle(&bad_s2_flag, 8192)).is_err());
+
+        // Reject unsupported format, version, overflow temperature, and out-of-range noise_alpha
+        let mut bad_fmt = base(2, vec!["eng_Latn", "fra_Latn"], 4, 8 * 20 * 4, 1.0);
+        bad_fmt["format"] = serde_json::json!("OTHER");
+        assert!(Detector::from_bytes(&build_synthetic_bundle(&bad_fmt, 8192)).is_err());
+
+        let mut bad_ver = base(2, vec!["eng_Latn", "fra_Latn"], 4, 8 * 20 * 4, 1.0);
+        bad_ver["version"] = serde_json::json!(2);
+        assert!(Detector::from_bytes(&build_synthetic_bundle(&bad_ver, 8192)).is_err());
+
+        let bad_tiny_temp = build_synthetic_bundle(&base(2, vec!["eng_Latn", "fra_Latn"], 4, 8 * 20 * 4, 1e-45), 8192);
+        assert!(Detector::from_bytes(&bad_tiny_temp).is_err());
+
+        let mut bad_alpha = base(2, vec!["eng_Latn", "fra_Latn"], 4, 8 * 20 * 4, 1.0);
+        bad_alpha["cascade"]["noise_alpha"] = serde_json::json!(1.5);
+        assert!(Detector::from_bytes(&build_synthetic_bundle(&bad_alpha, 8192)).is_err());
     }
 
     fn find_local_bundle() -> Option<PathBuf> {
@@ -628,6 +660,32 @@ mod tests {
         assert_eq!(batch[1].iso639_1, Some("zh"));
         assert_eq!(batch[2].iso639_1, Some("ja"));
         assert!(batch[3].is_noise);
+
+        // Verify empty/whitespace inputs abstain instead of returning a language
+        for blank in ["", "   ", "\t\n\r", "\u{200b}\u{feff}"] {
+            for mode in [Mode::Auto, Mode::Fast] {
+                let rb = det.detect_with(blank, &DetectOptions::default().with_mode(mode));
+                assert_eq!(rb.label, "und_Zyyy");
+                assert!(rb.is_noise);
+                assert!(!rb.is_reliable);
+            }
+        }
+
+        // Verify candidate set never marks zxx/und as reliable and never fails open on empty resolved cands
+        let r_zxx = det.detect_with(
+            "SELECT * FROM events;",
+            &DetectOptions::default().with_candidates(&["en", "fr", "zxx_Zxxx"]),
+        );
+        assert_eq!(r_zxx.label, "zxx_Zxxx");
+        assert!(r_zxx.is_noise);
+        assert!(!r_zxx.is_reliable);
+
+        let r_empty_cand = det.detect_with(
+            "hello world",
+            &DetectOptions::default().with_candidates(&["not-a-lang"]),
+        );
+        assert_eq!(r_empty_cand.label, "und_Zyyy");
+        assert!(!r_empty_cand.is_reliable);
 
         // Verify from_bytes matches from_file
         let raw = std::fs::read(&path).expect("read bundle bytes");

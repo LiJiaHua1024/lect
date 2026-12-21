@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   rust-check:
     runs-on: ubuntu-latest
@@ -14,15 +17,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Cache verified model bundle
+        id: cache-model-rust
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/lect
+          key: lect-model-v04-f21992cf
+      - name: Download verified model bundle for live Rust tests
+        if: steps.cache-model-rust.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/lect
+          curl -fSL --retry 3 -o ~/.cache/lect/lect_v04.lect \
+            https://huggingface.co/LiJiaHua1024/lect/resolve/main/lect_v04.lect \
+            || curl -fSL --retry 3 -o ~/.cache/lect/lect_v04.lect \
+            https://github.com/LiJiaHua1024/lect/releases/download/v0.4.0/lect_v04.lect
+          echo "f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966  $HOME/.cache/lect/lect_v04.lect" | sha256sum -c -
       - name: Cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Rust unit tests (default and no-default-features)
         run: |
           cargo test -p lect
           cargo test -p lect --no-default-features
+      - name: WebAssembly target check
+        run: cargo check -p lect --target wasm32-unknown-unknown --no-default-features
       - name: Rustdoc check
         env:
           RUSTDOCFLAGS: -D warnings
@@ -48,8 +69,15 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dev dependencies & build native extension
         run: uv sync --group dev
+      - name: Cache verified model bundle
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/lect
+          key: lect-model-v04-f21992cf
+      - name: Download verified model bundle
+        run: uv run --group dev lect download --quiet
       - name: Ruff lint
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: uv run --group dev ruff check src tests
-      - name: Run unit tests
+      - name: Run unit tests (including live inference)
         run: uv run --group dev pytest -q tests/test_lect_api.py

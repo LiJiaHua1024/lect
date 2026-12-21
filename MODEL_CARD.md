@@ -24,7 +24,7 @@ Pretrained zero-copy `.lect` binary model bundles for the [`lect`](https://githu
 | File | Variant | Version | Size | SHA-256 | Description |
 | :--- | :--- | :--- | ---: | :--- | :--- |
 | `lect_v04.lect` | `default` | `v0.4.0` | 31.41 MB | `f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966` | Full two-stage orthogonal cascade (`Stage-1 1M×48 UINT4 HashLinear` + `Stage-2 160ch×3 FP16 KD Dual-Head ByteCNN`) |
-| `lect_v04_fast.lect` | `fast` | `v0.4.0` | 28.22 MB | `1379b74ad517df6504946655b47bd6485c9cbca2d827e3e42ed0d9150712c621` | Slim KD-distilled `1M×48 UINT4` Stage-1-only bundle (~12.2 µs short P50, 26.0 MB RAM, beats 1.37 GB `lingua-high` solo) |
+| `lect_v04_fast.lect` | `fast` | `v0.4.0` | 28.22 MB | `1379b74ad517df6504946655b47bd6485c9cbca2d827e3e42ed0d9150712c621` | Slim KD-distilled `1M×48 UINT4` Stage-1-only bundle (~3.8 µs short P50 in `v0.4.1+`, 26.0 MB RAM, beats 1.37 GB `lingua-high` solo) |
 | `lect_v03.lect` | legacy `default` | `v0.3.0` | 39.56 MB | `a8e5f07418fc3cd5b106580d127e50ea4bf1e70fc31d9e3592dbfc6c3b12cfb1` | Retained for `lect==0.3.0` backward compatibility |
 | `lect_v03_fast.lect` | legacy `fast` | `v0.3.0` | 33.24 MB | `0c84631a11e7006964a9a46b33b5836577c79362d773b1bed4b0959bb7cd82fa` | Retained for `lect==0.3.0` backward compatibility |
 | `lect_v02.lect` | legacy `default` | `v0.2.0` | 36.98 MB | `eade43c45caa96ca9c91429a66283aadfba2f3b2283b6b47f2182778a22c2a78` | Retained for `lect==0.2.0` backward compatibility |
@@ -64,7 +64,8 @@ print(res.label, res.is_romanized, res.prob)
   - T6 Loanwords & Code-Switching: **92.8% All Acc** (`LinCE Spa-Eng`: **97.9%**, `LinCE Hin-Eng`: **88.7%**, `long_matrix`: **97.5%**, `short_hard_loanwords`: **89.2%**)
   - T7 Noise Abstention: **pAUC@10% = 0.968**, **Rec@2% FPR = 97.1%**, **Rec@5% FPR = 97.5%**, default operating point **98.0% recall @ 7.3% FPR**, code snippet abstention **97.5%**
   - T8 Caller-Prior Routing: **89.0%** (`Macro-F1 84.8%`)
-  - Single-thread CPU runtime (zero PyTorch/ONNX): **37.2 MB net RAM**, **8.9 ms cold load**, **15.4 µs short P50 (696.8 µs P95)**, **39.9 µs long P50** (`fast`: 26.0 MB RAM, **12.2 µs short / 31.3 µs long P50**).
+  - Single-thread CPU runtime (`v0.4.1+`, zero PyTorch/ONNX, Ryzen 5 5600X AVX2): **31.4 MB net RAM**, **16.3 ms cold load** (includes INT8 panel packing), **5.8 µs short P50 (~260 µs P95)**, **18.3 µs long P50** (`fast`: 26.0 MB RAM, **3.8 µs short / 11.6 µs long P50**). Multi-core `detect_batch()` reaches **1.87M lines/s** (`fast` short) / **118k lines/s** (`auto` short).
+  - Interactive browser demo (WebAssembly): [Hugging Face Spaces](https://huggingface.co/spaces/LiJiaHua1024/lect).
 - **Untouched Blind Third-Party Verification (463,864 samples)**:
   - `lingua` Official 75-Lang (225,000 rows): **86.97%** (`97.12% / 88.99% / 74.79%`) — 3-for-3 sweep over 1,370 MB `lingua-high` (`86.42%`); `28.2 MB fast` hits **86.50%** solo.
   - `papluca` HF #1 LID (10,000 rows): **99.57%** (`20L`) / **99.50%** (`122L` open-set, surpassing 745 MB `glotlid_v4` `99.48%`).

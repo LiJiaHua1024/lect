@@ -98,6 +98,12 @@ impl Stage1Spans {
             .embed_dim
             .checked_add(h.struct_dim)
             .ok_or("stage1 input dimension overflow")?;
+        if d_in > 131_072 || h.stage1.hidden_dim > 131_072 {
+            return Err(format!(
+                "stage1 GEMV dimension exceeds safe INT8 accumulator bound (d_in={d_in}, hidden_dim={})",
+                h.stage1.hidden_dim
+            ));
+        }
         let emb_dtype = h
             .tensors
             .get("s1.emb_q")

@@ -14,6 +14,7 @@ use crate::features::D_STRUCT;
 
 const MAGIC: &[u8; 8] = b"LECT0001";
 const ALIGN: usize = 64;
+const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
@@ -116,6 +117,11 @@ pub struct TensorSpan {
 }
 
 impl LectBundle {
+    /// Memory-map a `.lect` bundle file from disk.
+    ///
+    /// The underlying file must remain immutable (not truncated or modified in place) for the
+    /// lifetime of the loaded bundle. Callers operating on untrusted or mutable paths should read
+    /// bytes into memory and use [`LectBundle::from_bytes`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
@@ -151,6 +157,11 @@ impl LectBundle {
             return Err("Invalid .lect magic header (expected LECT0001)".to_string());
         }
         let hdr_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        if hdr_len > MAX_HEADER_BYTES {
+            return Err(format!(
+                "Bundle header length ({hdr_len} bytes) exceeds limit ({MAX_HEADER_BYTES} bytes)"
+            ));
+        }
         let hdr_end = 12usize
             .checked_add(hdr_len)
             .ok_or("Header length overflow")?;
@@ -159,6 +170,18 @@ impl LectBundle {
         }
         let header: BundleHeader = serde_json::from_slice(&raw[12..hdr_end])
             .map_err(|e| format!("Invalid bundle header JSON: {e}"))?;
+        if header.format != "LECT0001" {
+            return Err(format!(
+                "Unsupported bundle format {:?} (expected \"LECT0001\")",
+                header.format
+            ));
+        }
+        if header.version != 1 {
+            return Err(format!(
+                "Unsupported bundle version {} (expected 1)",
+                header.version
+            ));
+        }
         if header.num_classes == 0 || header.num_classes > u16::MAX as usize {
             return Err(format!(
                 "Invalid num_classes {} (expected 1..={})",
@@ -182,7 +205,10 @@ impl LectBundle {
         if header.has_stage2 != header.stage2.is_some() {
             return Err("Header has_stage2 flag disagrees with stage2 metadata presence".to_string());
         }
-        if !header.stage1.temperature.is_finite() || header.stage1.temperature <= 0.0 {
+        if !header.stage1.temperature.is_finite()
+            || header.stage1.temperature <= 0.0
+            || !(1.0 / header.stage1.temperature).is_finite()
+        {
             return Err(format!(
                 "Invalid stage1 temperature {}",
                 header.stage1.temperature
@@ -192,9 +218,11 @@ impl LectBundle {
             || !header.cascade.tau.is_finite()
             || !header.cascade.margin.is_finite()
             || !header.cascade.s1_weight.is_finite()
+            || !(0.0..=1.0).contains(&header.cascade.s1_weight)
             || !header.cascade.noise_alpha.is_finite()
+            || !(0.0..=1.0).contains(&header.cascade.noise_alpha)
         {
-            return Err("Bundle header contains non-finite threshold/cascade parameters".to_string());
+            return Err("Bundle header contains invalid threshold/cascade parameters".to_string());
         }
         let data_start = hdr_end
             .checked_add(ALIGN - 1)

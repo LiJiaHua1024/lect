@@ -1,6 +1,6 @@
 //! PyO3 Python bindings for `lect._core`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use lect::{casefold, features, normalize};
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyBytes, PyList, PyString, PyTuple, PyType};
 use rayon::prelude::*;
 
 fn parse_mode(mode: &str) -> PyResult<InferenceMode> {
@@ -231,6 +231,22 @@ impl Candidate {
             iso,
             rom
         )
+    }
+
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(PyObject, PyObject)> {
+        let cls = py.get_type::<Candidate>().into_any().unbind();
+        let args = (
+            self.label(py),
+            self.language(py),
+            self.script(py),
+            self.prob,
+            self.iso639_1(py),
+            self.romanized_flag(),
+        )
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        Ok((cls, args))
     }
 
     fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<PyObject> {
@@ -555,6 +571,31 @@ impl Detection {
         )
     }
 
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(PyObject, PyObject)> {
+        let cls = py.get_type::<Detection>().into_any().unbind();
+        let top_k: Vec<Py<Candidate>> = self
+            .top_k_vec()
+            .into_iter()
+            .map(|c| Py::new(py, c))
+            .collect::<PyResult<_>>()?;
+        let args = (
+            self.label(py),
+            self.language(py),
+            self.script(py),
+            self.prob_val(),
+            self.reliable_val(),
+            self.iso639_1(py),
+            self.romanized_val(),
+            self.noise_val(),
+            self.stage2_val(),
+            top_k,
+        )
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        Ok((cls, args))
+    }
+
     fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<PyObject> {
         let py = other.py();
         if let Ok(o) = other.extract::<PyRef<'_, Detection>>() {
@@ -589,6 +630,20 @@ impl Detection {
 
 type PyDetectionTuple = (Py<PyString>, f32, bool, bool, Vec<(Py<PyString>, f32)>);
 
+/// Push valid UTF-8 bytes from a Python `str`, replacing lone UTF-16 surrogates with U+FFFD
+/// so a single malformed scraped line never crashes a multi-thousand-row batch.
+#[inline]
+fn push_py_str_lossy(ps: &Bound<'_, PyString>, flat: &mut Vec<u8>) -> PyResult<()> {
+    if let Ok(s) = ps.to_str() {
+        flat.extend_from_slice(s.as_bytes());
+        return Ok(());
+    }
+    let encoded = ps.call_method1("encode", ("utf-8", "replace"))?;
+    let bytes = encoded.downcast::<PyBytes>()?;
+    flat.extend_from_slice(bytes.as_bytes());
+    Ok(())
+}
+
 /// Pack any Python iterable of `str` into ONE contiguous UTF-8 byte buffer + offsets (2 allocs total).
 fn pack_py_texts(texts: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<usize>)> {
     let hint = texts.len().unwrap_or(16);
@@ -601,7 +656,7 @@ fn pack_py_texts(texts: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<usize>)> {
             let ps = item
                 .downcast::<PyString>()
                 .map_err(|_| PyTypeError::new_err("detect_batch expects strings"))?;
-            flat.extend_from_slice(ps.to_str()?.as_bytes());
+            push_py_str_lossy(ps, &mut flat)?;
             offsets.push(flat.len());
         }
     } else if let Ok(tup) = texts.downcast::<PyTuple>() {
@@ -609,7 +664,7 @@ fn pack_py_texts(texts: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<usize>)> {
             let ps = item
                 .downcast::<PyString>()
                 .map_err(|_| PyTypeError::new_err("detect_batch expects strings"))?;
-            flat.extend_from_slice(ps.to_str()?.as_bytes());
+            push_py_str_lossy(ps, &mut flat)?;
             offsets.push(flat.len());
         }
     } else {
@@ -618,7 +673,7 @@ fn pack_py_texts(texts: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<usize>)> {
             let ps = item
                 .downcast::<PyString>()
                 .map_err(|_| PyTypeError::new_err("detect_batch expects strings"))?;
-            flat.extend_from_slice(ps.to_str()?.as_bytes());
+            push_py_str_lossy(ps, &mut flat)?;
             offsets.push(flat.len());
         }
     }
@@ -632,26 +687,67 @@ struct NativeEngine {
 }
 
 impl NativeEngine {
-    fn resolve_cands(&self, candidates: Option<Vec<String>>) -> Option<Vec<usize>> {
-        candidates.map(|cs| {
-            cs.iter()
-                .filter_map(|c| self.inner.label_index(c))
-                .collect()
-        })
+    fn check_mode(&self, mode: &str) -> PyResult<InferenceMode> {
+        let m = parse_mode(mode)?;
+        if m == InferenceMode::Stage2Only && !self.inner.has_stage2() {
+            return Err(PyValueError::new_err(
+                "mode='stage2' requires a model bundle containing Stage-2 weights",
+            ));
+        }
+        Ok(m)
     }
 
-    fn resolve_priors(&self, priors: Option<HashMap<String, f32>>) -> Option<Vec<(usize, f32)>> {
-        priors.map(|mp| {
-            mp.iter()
-                .filter_map(|(k, &v)| {
-                    if v > 0.0 {
-                        self.inner.label_index(k).map(|i| (i, v.ln()))
-                    } else {
-                        None
+    fn resolve_cands(&self, candidates: Option<Vec<String>>) -> PyResult<Option<Vec<usize>>> {
+        match candidates {
+            None => Ok(None),
+            Some(cs) => {
+                if cs.is_empty() {
+                    return Err(PyValueError::new_err(
+                        "candidates must be non-empty when specified (pass None for unrestricted detection)",
+                    ));
+                }
+                let mut seen = HashSet::with_capacity(cs.len());
+                let mut out = Vec::with_capacity(cs.len());
+                for c in &cs {
+                    if let Some(idx) = self.inner.label_index(c) {
+                        if seen.insert(idx) {
+                            out.push(idx);
+                        }
                     }
-                })
-                .collect()
-        })
+                }
+                if out.is_empty() {
+                    return Err(PyValueError::new_err(format!(
+                        "None of the provided candidates matched supported model labels: {cs:?}"
+                    )));
+                }
+                Ok(Some(out))
+            }
+        }
+    }
+
+    fn resolve_priors(&self, priors: Option<HashMap<String, f32>>) -> PyResult<Option<Vec<(usize, f32)>>> {
+        match priors {
+            None => Ok(None),
+            Some(mp) => {
+                let mut out = Vec::with_capacity(mp.len());
+                for (k, &v) in &mp {
+                    if !v.is_finite() {
+                        return Err(PyValueError::new_err(format!(
+                            "Prior weight for {k:?} must be finite, got {v}"
+                        )));
+                    }
+                    if v > 0.0 {
+                        if let Some(i) = self.inner.label_index(k) {
+                            let lp = v.ln();
+                            if lp.is_finite() {
+                                out.push((i, lp));
+                            }
+                        }
+                    }
+                }
+                Ok(Some(out))
+            }
+        }
     }
 
     fn indexed_to_tuple(&self, py: Python<'_>, res: IndexedDetection) -> PyDetectionTuple {
@@ -723,7 +819,9 @@ impl NativeEngine {
 impl NativeEngine {
     #[new]
     fn new(py: Python<'_>, bundle_path: PathBuf) -> PyResult<Self> {
-        let inner = LectEngine::open(&bundle_path).map_err(PyValueError::new_err)?;
+        let inner = py
+            .allow_threads(|| LectEngine::open(&bundle_path))
+            .map_err(PyValueError::new_err)?;
         let meta: Vec<PyLabelMeta> = inner
             .labels()
             .iter()
@@ -764,22 +862,35 @@ impl NativeEngine {
     #[pyo3(signature = (text, mode="auto", top_k=5, candidates=None, priors=None))]
     fn detect_obj(
         &self,
-        text: &str,
+        text: &Bound<'_, PyString>,
         mode: &str,
         top_k: usize,
         candidates: Option<Vec<String>>,
         priors: Option<HashMap<String, f32>>,
     ) -> PyResult<Detection> {
-        let m = parse_mode(mode)?;
-        let cand_idx = self.resolve_cands(candidates);
-        let prior_pairs = self.resolve_priors(priors);
-        let res = self.inner.detect_indexed(
-            text,
-            m,
-            top_k,
-            cand_idx.as_deref(),
-            prior_pairs.as_deref(),
-        );
+        let m = self.check_mode(mode)?;
+        let cand_idx = self.resolve_cands(candidates)?;
+        let prior_pairs = self.resolve_priors(priors)?;
+        let res = if let Ok(s) = text.to_str() {
+            self.inner.detect_indexed(
+                s,
+                m,
+                top_k,
+                cand_idx.as_deref(),
+                prior_pairs.as_deref(),
+            )
+        } else {
+            let mut buf = Vec::new();
+            push_py_str_lossy(text, &mut buf)?;
+            let s = std::str::from_utf8(&buf).unwrap_or("");
+            self.inner.detect_indexed(
+                s,
+                m,
+                top_k,
+                cand_idx.as_deref(),
+                prior_pairs.as_deref(),
+            )
+        };
         Ok(Detection::from_indexed(Arc::clone(&self.meta), res))
     }
 
@@ -794,9 +905,9 @@ impl NativeEngine {
         candidates: Option<Vec<String>>,
         priors: Option<HashMap<String, f32>>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let m = parse_mode(mode)?;
-        let cand_idx = self.resolve_cands(candidates);
-        let prior_pairs = self.resolve_priors(priors);
+        let m = self.check_mode(mode)?;
+        let cand_idx = self.resolve_cands(candidates)?;
+        let prior_pairs = self.resolve_priors(priors)?;
         let (flat, offsets) = pack_py_texts(texts)?;
         let results = self.run_batch_indexed(py, flat, offsets, m, top_k, cand_idx, prior_pairs);
         let mut objs: Vec<Py<Detection>> = Vec::with_capacity(results.len());
@@ -812,22 +923,35 @@ impl NativeEngine {
     fn detect(
         &self,
         py: Python<'_>,
-        text: &str,
+        text: &Bound<'_, PyString>,
         mode: &str,
         top_k: usize,
         candidates: Option<Vec<String>>,
         priors: Option<HashMap<String, f32>>,
     ) -> PyResult<PyDetectionTuple> {
-        let m = parse_mode(mode)?;
-        let cand_idx = self.resolve_cands(candidates);
-        let prior_pairs = self.resolve_priors(priors);
-        let res = self.inner.detect_indexed(
-            text,
-            m,
-            top_k,
-            cand_idx.as_deref(),
-            prior_pairs.as_deref(),
-        );
+        let m = self.check_mode(mode)?;
+        let cand_idx = self.resolve_cands(candidates)?;
+        let prior_pairs = self.resolve_priors(priors)?;
+        let res = if let Ok(s) = text.to_str() {
+            self.inner.detect_indexed(
+                s,
+                m,
+                top_k,
+                cand_idx.as_deref(),
+                prior_pairs.as_deref(),
+            )
+        } else {
+            let mut buf = Vec::new();
+            push_py_str_lossy(text, &mut buf)?;
+            let s = std::str::from_utf8(&buf).unwrap_or("");
+            self.inner.detect_indexed(
+                s,
+                m,
+                top_k,
+                cand_idx.as_deref(),
+                prior_pairs.as_deref(),
+            )
+        };
         Ok(self.indexed_to_tuple(py, res))
     }
 
@@ -842,9 +966,9 @@ impl NativeEngine {
         candidates: Option<Vec<String>>,
         priors: Option<HashMap<String, f32>>,
     ) -> PyResult<Vec<PyDetectionTuple>> {
-        let m = parse_mode(mode)?;
-        let cand_idx = self.resolve_cands(candidates);
-        let prior_pairs = self.resolve_priors(priors);
+        let m = self.check_mode(mode)?;
+        let cand_idx = self.resolve_cands(candidates)?;
+        let prior_pairs = self.resolve_priors(priors)?;
         let (flat, offsets) = pack_py_texts(texts)?;
         let results = self.run_batch_indexed(py, flat, offsets, m, top_k, cand_idx, prior_pairs);
         Ok(results

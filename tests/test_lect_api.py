@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import math
+import os
+import pickle
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -15,10 +18,24 @@ import lect
 from lect._core import casefold_py, normalize_homoglyphs_py
 from lect.aliases import LabelResolver
 from lect.cli import main as cli_main
-from lect.download import MODEL_SPECS, ModelSpec, build_mirror_urls, download_model
+from lect.download import MODEL_SPECS, ModelSpec, build_mirror_urls, cache_dir, download_model
 
-BUNDLE_PATH = Path(__file__).resolve().parents[1] / "models" / "lect_v04.lect"
-HAS_BUNDLE = BUNDLE_PATH.exists()
+
+def _locate_test_bundle() -> Path | None:
+    env_p = os.environ.get("LECT_MODEL_PATH")
+    candidates = [
+        Path(env_p) if env_p else None,
+        Path(__file__).resolve().parents[1] / "models" / "lect_v04.lect",
+        cache_dir() / "lect_v04.lect",
+    ]
+    for p in candidates:
+        if p is not None and p.is_file():
+            return p
+    return None
+
+
+BUNDLE_PATH = _locate_test_bundle()
+HAS_BUNDLE = BUNDLE_PATH is not None
 
 
 def test_casefold_unicode_spot_checks() -> None:
@@ -41,25 +58,41 @@ def test_homoglyph_restoration_and_safety() -> None:
 def test_alias_resolver() -> None:
     r = LabelResolver(
         [
-            "eng_Latn", "fra_Latn", "zho_Hans", "zho_Hant", "yue_Hant", "zho_Latn",
+            "eng_Latn", "fra_Latn", "por_Latn", "ind_Latn", "jav_Latn", "tso_Latn",
+            "zho_Hans", "zho_Hant", "yue_Hant", "zho_Latn",
             "jpn_Jpan", "jpn_Latn", "hin_Deva", "hin_Latn", "ara_Arab", "ara_Latn",
             "msa_Latn", "nob_Latn", "nno_Latn", "srp_Cyrl", "srp_Latn",
         ]
     )
     assert r.resolve_one("en") == ["eng_Latn"]
+    assert r.resolve_one("en-US") == ["eng_Latn"]
+    assert r.resolve_one("pt-BR") == ["por_Latn"]
+    assert r.resolve_one("ja-JP") == ["jpn_Jpan"]
     assert r.resolve_one("zh-CN") == ["zho_Hans"]
     assert r.resolve_one("zh-TW") == ["zho_Hant"]
+    assert r.resolve_one("zh-Hant-TW") == ["zho_Hant"]
+    assert r.resolve_one("sr-Latn") == ["srp_Latn"]
+    assert r.resolve_one("sr-Cyrl-RS") == ["srp_Cyrl"]
     assert r.resolve_one("zh") == ["zho_Hans", "zho_Hant"]
+    assert r.resolve_one("jv") == ["jav_Latn"]
+    assert r.resolve_one("jw") == ["jav_Latn"]
+    assert r.resolve_one("in") == ["ind_Latn"]
+    assert r.resolve_one("ts") == ["tso_Latn"]
+    assert r.resolve_one("en-notavalidsubtag") == []
     assert r.resolve_one("pinyin") == ["zho_Latn"]
     assert r.resolve_one("romaji") == ["jpn_Latn"]
     assert r.resolve_one("hinglish") == ["hin_Latn"]
     assert r.resolve_one("arabizi") == ["ara_Latn"]
     assert r.resolve_one("zsm_Latn") == ["msa_Latn"]
-    assert r.resolve_candidates(["en", "fr", "pinyin"]) == ["eng_Latn", "fra_Latn", "zho_Latn"]
+    assert r.resolve_candidates(["en-US", "fr", "pinyin"]) == ["eng_Latn", "fra_Latn", "zho_Latn"]
     priors = r.resolve_priors({"en": 0.6, "zh": 0.4})
     assert pytest.approx(priors["eng_Latn"]) == 0.6
     assert pytest.approx(priors["zho_Hans"]) == 0.2
     assert pytest.approx(priors["zho_Hant"]) == 0.2
+    with pytest.raises(ValueError, match="finite"):
+        r.resolve_priors({"en": math.inf})
+    with pytest.raises(ValueError, match="finite"):
+        r.resolve_priors({"en": math.nan})
 
 
 @pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
@@ -411,4 +444,141 @@ def test_native_detection_metadata_parity_and_parallel_batch() -> None:
         single = [det.detect(t, mode=mode) for t in batch_texts]
         batched = det.detect_batch((t for t in batch_texts), mode=mode)
         assert batched == single
+
+    # Pickle round-trip for Detection and Candidate
+    assert pickle.loads(pickle.dumps(r_obj)) == r_obj
+    assert pickle.loads(pickle.dumps(r_obj.top_k[0])) == r_obj.top_k[0]
+
+
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
+def test_empty_whitespace_candidates_priors_and_surrogates() -> None:
+    assert BUNDLE_PATH is not None
+    det = lect.Detector(BUNDLE_PATH)
+
+    # Empty, whitespace-only, and zero-width-only inputs must abstain cleanly (never hau_Latn)
+    for blank in ("", "   ", "\t\n\r", "\xa0\u2003", "\u200b\ufeff"):
+        for mode in ("auto", "fast"):
+            res = det.detect(blank, mode=mode)
+            assert res.label == "und_Zyyy"
+            assert res.is_noise is True
+            assert res.is_reliable is False
+
+    # BCP-47 candidates resolve properly
+    r_bcp = det.detect("Hello world, how are you?", candidates=["en-US", "fr"])
+    assert r_bcp.label == "eng_Latn"
+
+    # Candidates including noise class apply Stage-2 noise fusion and never mark noise reliable
+    r_sql_cands = det.detect("SELECT user_id, COUNT(*) FROM events WHERE status = 200;", candidates=["en", "fr", "zxx_Zxxx"])
+    assert r_sql_cands.label == "zxx_Zxxx"
+    assert r_sql_cands.is_noise is True
+    assert r_sql_cands.is_reliable is False
+
+    r_only_zxx = det.detect("SELECT * FROM t;", candidates=["zxx_Zxxx"])
+    assert r_only_zxx.label == "zxx_Zxxx"
+    assert r_only_zxx.is_noise is True
+    assert r_only_zxx.is_reliable is False
+
+    # Empty or unresolvable candidate lists must raise ValueError (never fail-open)
+    with pytest.raises(ValueError, match="non-empty"):
+        det.detect("hello world", candidates=[])
+    with pytest.raises(ValueError, match="None of the provided candidates"):
+        det.detect("hello world", candidates=["xx", "not-a-lang"])
+
+    # Non-finite priors raise ValueError
+    with pytest.raises(ValueError, match="finite"):
+        det.detect("hello world", priors={"en": math.inf})
+    with pytest.raises(ValueError, match="finite"):
+        det.detect("hello world", priors={"en": math.nan})
+
+    # Lone UTF-16 surrogates do not crash detect() or detect_batch()
+    dirty = "Hello world \ud800 how are you today?"
+    assert det.detect(dirty).label == "eng_Latn"
+    batch_dirty = det.detect_batch(["Bonjour le monde", dirty, "ni zai gan ma ne"])
+    assert [x.label for x in batch_dirty] == ["fra_Latn", "eng_Latn", "zho_Latn"]
+
+    # Requesting mode="stage2" on a Stage-1-only bundle raises ValueError
+    fast_path = Path(__file__).resolve().parents[1] / "models" / "lect_v04_fast.lect"
+    if fast_path.is_file():
+        fast_det = lect.Detector(fast_path)
+        with pytest.raises(ValueError, match="Stage-2"):
+            fast_det.detect("hello world", mode="stage2")
+
+
+def test_downloader_redirect_validation_incomplete_read_and_verify_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"LECT_REDIRECT_AND_FALLBACK_PAYLOAD"
+    good_sha = hashlib.sha256(payload).hexdigest()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            if self.path == "/redir_ftp":
+                self.send_response(302)
+                self.send_header("Location", "ftp://127.0.0.1/evil.lect")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/truncated":
+                # Claim 200 bytes then close early -> triggers http.client.IncompleteRead
+                self.send_response(200)
+                self.send_header("Content-Length", "200")
+                self.end_headers()
+                self.wfile.write(b"partial")
+                self.wfile.flush()
+                self.close_connection = True
+            elif self.path == "/good":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setitem(
+            MODEL_SPECS,
+            "default",
+            ModelSpec("default", "redir.lect", good_sha, len(payload)),
+        )
+        base = f"http://127.0.0.1:{port}"
+
+        # 302 redirect to ftp:// must be rejected even with verify=False
+        with pytest.raises(RuntimeError, match="Unsupported download URL"):
+            download_model("default", dest_dir=tmp_path / "r1", verify=False, mirror_urls=[f"{base}/redir_ftp"])
+
+        # IncompleteRead on mirror 1 must cleanly fall back to healthy mirror 2
+        out = download_model(
+            "default",
+            dest_dir=tmp_path / "r2",
+            mirror_urls=[f"{base}/truncated", f"{base}/good"],
+        )
+        assert out.read_bytes() == payload
+
+        # Explicit expected_sha256 is enforced even if verify=False on auto-discovered cache
+        cache_root = tmp_path / "r3_cache"
+        cache_root.mkdir()
+        (cache_root / "redir.lect").write_bytes(payload)
+        monkeypatch.delenv("LECT_MODEL_PATH", raising=False)
+        monkeypatch.setenv("LECT_CACHE_DIR", str(cache_root))
+        with pytest.raises(ValueError, match="integrity verification failed"):
+            lect.resolve_model_path(auto_download=False, verify=False, expected_sha256="0" * 64)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cli_missing_explicit_model_returns_nonzero(tmp_path: Path) -> None:
+    rc = cli_main(["info", "--model", str(tmp_path / "nonexistent.lect")])
+    assert rc == 1
+
 

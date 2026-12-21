@@ -880,7 +880,8 @@ def main() -> None:
     p_ga.add_argument(
         "--blind-dir",
         type=Path,
-        default=Path(r"C:\Users\李家华\.gemini\antigravity\brain\a7eb3fad-c996-4949-94fd-7db512982369\scratch\third_party_bench"),
+        required=True,
+        help="Directory containing untouched third-party benchmark data.",
     )
     p_ga.add_argument("--batch-size", type=int, default=384)
 

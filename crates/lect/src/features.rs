@@ -280,6 +280,40 @@ impl FeatureWorkspace {
         }
         self.table_gen
     }
+
+    /// Reclaim excessive TLS scratch capacity after unusually large inputs.
+    pub fn shrink_if_oversized(&mut self) {
+        const LIMIT: usize = 65_536;
+        const TARGET: usize = 4_096;
+        if self.norm_chars.capacity() > LIMIT {
+            self.norm_chars.clear();
+            self.norm_chars.shrink_to(TARGET);
+        }
+        if self.padded_str.capacity() > LIMIT {
+            self.padded_str.clear();
+            self.padded_str.shrink_to(TARGET);
+        }
+        if self.padded_offs.capacity() > LIMIT {
+            self.padded_offs.clear();
+            self.padded_offs.shrink_to(TARGET);
+        }
+        if self.collapsed_str.capacity() > LIMIT {
+            self.collapsed_str.clear();
+            self.collapsed_str.shrink_to(TARGET);
+        }
+        if self.collapsed_offs.capacity() > LIMIT {
+            self.collapsed_offs.clear();
+            self.collapsed_offs.shrink_to(TARGET);
+        }
+        if self.valid_words_bounds.capacity() > LIMIT {
+            self.valid_words_bounds.clear();
+            self.valid_words_bounds.shrink_to(TARGET);
+        }
+        if self.byte_norm_buf.capacity() > LIMIT {
+            self.byte_norm_buf.clear();
+            self.byte_norm_buf.shrink_to(TARGET);
+        }
+    }
 }
 
 #[inline(always)]

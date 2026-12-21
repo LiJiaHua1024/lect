@@ -196,6 +196,7 @@ impl Stage2Spans {
         }
         if !meta.temperature.is_finite()
             || meta.temperature <= 0.0
+            || !(1.0 / meta.temperature).is_finite()
             || !meta.rel_thresh.is_finite()
             || !meta.noise_thresh.is_finite()
         {
@@ -232,10 +233,19 @@ impl Stage2Spans {
         let k3 = e_dim.checked_mul(3).ok_or("s2.conv3_w dim overflow")?;
         let k5 = e_dim.checked_mul(5).ok_or("s2.conv5_w dim overflow")?;
         let k7 = e_dim.checked_mul(7).ok_or("s2.conv7_w dim overflow")?;
+        if k7 > 131_072 || c_tot_3 > 131_072 || trunk_in_dim > 131_072 || meta.hidden_dim > 131_072
+        {
+            return Err("stage2 GEMM/GEMV dimension exceeds safe INT8 accumulator bound".to_string());
+        }
 
         let mut blocks = Vec::with_capacity(meta.num_dilated_blocks);
         for i in 0..meta.num_dilated_blocks {
-            let dil = *meta.dilations.get(i).unwrap_or(&(1usize << (i + 1)));
+            let dil = match meta.dilations.get(i).copied() {
+                Some(d) => d,
+                None => 1usize
+                    .checked_shl((i + 1) as u32)
+                    .ok_or_else(|| format!("Default dilation shift overflow at block {i}"))?,
+            };
             if dil == 0 || dil > 65_536 {
                 return Err(format!("Invalid stage2 block {i} dilation: {dil}"));
             }
@@ -251,10 +261,17 @@ impl Stage2Spans {
         }
         let attn_b_sp = bundle.span_exact("s2.attn_b", "f32", 1)?;
         let attn_b = bundle.slice_f32(attn_b_sp)[0];
+        if !attn_b.is_finite() {
+            return Err("s2.attn_b must be finite".to_string());
+        }
         let (noise_w, noise_b) = if meta.has_noise_head {
             let nw = bundle.span_exact("s2.noise_w", "f32", meta.hidden_dim)?;
             let nb_sp = bundle.span_exact("s2.noise_b", "f32", 1)?;
-            (Some(nw), bundle.slice_f32(nb_sp)[0])
+            let nb = bundle.slice_f32(nb_sp)[0];
+            if !nb.is_finite() {
+                return Err("s2.noise_b must be finite".to_string());
+            }
+            (Some(nw), nb)
         } else {
             (None, 0.0)
         };

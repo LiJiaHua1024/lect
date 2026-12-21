@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from lect._version import __version__
 from lect.detector import (
     Detector,
     default_detector,
@@ -13,8 +14,6 @@ from lect.detector import (
 )
 from lect.download import ModelVariant, cache_dir, download_model
 from lect.types import Candidate, Detection, Mode
-
-__version__ = "0.4.2"
 
 __all__ = [
     "Candidate",
