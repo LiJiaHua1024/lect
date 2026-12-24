@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 from lect.detector import Detector, resolve_model_path
 from lect.download import MODEL_SPECS, cache_dir, download_model
-from lect.types import Detection, Mode
+from lect.types import Detection, Mode, Segment
 
 _STDIN_BATCH_SIZE = 512
 
@@ -57,6 +57,36 @@ def _det_to_dict(det: Detection, text: str | None = None) -> dict[str, object]:
     if text is not None:
         out["text"] = text
     return out
+
+
+def _seg_to_dict(seg: Segment) -> dict[str, object]:
+    return {
+        "start": seg.start,
+        "end": seg.end,
+        "text": seg.text,
+        "label": seg.label,
+        "language": seg.language,
+        "iso639_1": seg.iso639_1,
+        "script": seg.script,
+        "prob": round(seg.prob, 6),
+        "is_reliable": seg.is_reliable,
+        "is_romanized": seg.is_romanized,
+        "is_noise": seg.is_noise,
+    }
+
+
+def _format_segment(seg: Segment) -> str:
+    tags: list[str] = []
+    if seg.iso639_1:
+        tags.append(seg.iso639_1)
+    if seg.is_romanized:
+        tags.append("romanized")
+    if seg.is_noise:
+        tags.append("noise")
+    elif not seg.is_reliable:
+        tags.append("low-confidence")
+    tag_s = f" [{', '.join(tags)}]" if tags else ""
+    return f"[{seg.start}:{seg.end}]\t{seg.label:<10s} {seg.prob * 100:5.1f}%{tag_s}\t{seg.text}"
 
 
 def _cmd_download(argv: Sequence[str]) -> int:
@@ -148,6 +178,12 @@ def _run(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("-m", "--mode", choices=["auto", "fast", "accurate", "stage2"], default="auto")
     parser.add_argument("-k", "--top-k", type=int, default=1, help="Number of top candidates to display.")
     parser.add_argument("-c", "--candidates", default=None, help="Comma-separated candidate languages (e.g. en,fr,zh).")
+    parser.add_argument(
+        "-s",
+        "--segments",
+        action="store_true",
+        help="Segment multilingual input into contiguous language spans.",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--model", default=None, help="Path to a local .lect bundle.")
     args = parser.parse_args(raw_args)
@@ -156,6 +192,22 @@ def _run(argv: Sequence[str] | None = None) -> int:
     top_k = max(1, args.top_k)
     cands = [c.strip() for c in args.candidates.split(",") if c.strip()] if args.candidates else None
     det = Detector(args.model, mode=mode)
+
+    if args.segments:
+        if args.text:
+            query = " ".join(args.text)
+        elif not sys.stdin.isatty():
+            query = sys.stdin.read()
+        else:
+            parser.print_help()
+            return 0
+        segs = det.detect_segments(query, mode=mode, candidates=cands)
+        if args.as_json:
+            print(json.dumps([_seg_to_dict(seg) for seg in segs], ensure_ascii=False))
+        else:
+            for seg in segs:
+                print(_format_segment(seg))
+        return 0
 
     if args.text:
         query = " ".join(args.text)

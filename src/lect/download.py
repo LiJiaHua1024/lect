@@ -25,7 +25,7 @@ ModelVariant = Literal["default", "fast"]
 
 HF_REPO_ID = "LiJiaHua1024/lect"
 GITHUB_REPO = "LiJiaHua1024/lect"
-RELEASE_TAG = "v0.4.0"
+RELEASE_TAG = "v0.5.0"
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 
 
@@ -104,14 +104,14 @@ class ModelSpec:
 MODEL_SPECS: dict[str, ModelSpec] = {
     "default": ModelSpec(
         variant="default",
-        filename="lect_v04.lect",
-        sha256="f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966",
+        filename="lect_v05.lect",
+        sha256="10972a2f88e88028b185cf18412e164a3695885dbd11813b114f80f70ec1d0a7",
         size_bytes=32_931_908,
     ),
     "fast": ModelSpec(
         variant="fast",
-        filename="lect_v04_fast.lect",
-        sha256="1379b74ad517df6504946655b47bd6485c9cbca2d827e3e42ed0d9150712c621",
+        filename="lect_v05_fast.lect",
+        sha256="efc3a1c8cbb615ec09fdad5d0ca3e3a0e0e0243f04200c32d579ae7cca44ebf2",
         size_bytes=29_590_248,
     ),
 }

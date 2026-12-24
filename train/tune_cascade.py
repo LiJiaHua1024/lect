@@ -60,16 +60,21 @@ def main() -> None:
     parser.add_argument("--ckpt-dir", type=Path, default=Path(__file__).resolve().parent / "checkpoints" / "scale_v2")
     parser.add_argument("--stage1-ckpt", type=str, default="v2_stage1_hash.pt")
     parser.add_argument("--stage2-ckpt", type=str, default="v2_stage2_cnn.pt")
+    parser.add_argument("--split", type=str, default="auto", choices=["auto", "dev", "val_cal", "val_select"])
     parser.add_argument("--out-name", type=str, default="cascade_v2_config.json")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dev_ds = MemCachedSplit(args.data_dir / "cache", "dev", need_hash=True, need_bytes=True)
+    cache_dir = args.data_dir / "cache"
+    split_name = args.split
+    if split_name == "auto":
+        split_name = "val_cal" if (cache_dir / "val_cal_labels.npy").exists() else "dev"
+    dev_ds = MemCachedSplit(cache_dir, split_name, need_hash=True, need_bytes=True)
 
     s1_logits, _ = _collect_dev_outputs(args.ckpt_dir / args.stage1_ckpt, dev_ds, device)
     s2_logits, s2_noise = _collect_dev_outputs(args.ckpt_dir / args.stage2_ckpt, dev_ds, device)
     y = dev_ds.labels.astype(np.int64)
-    blens = dev_ds.byte_lens
+    clens = dev_ds.get_char_lens()
     st_arr = np.asarray(dev_ds.struct, dtype=np.float32)
 
     z1 = s1_logits - s1_logits.max(axis=1, keepdims=True)
@@ -153,7 +158,7 @@ def main() -> None:
         (0.82, 0.70),
         (0.75, 0.60),
     ]:
-        early = (blens >= 12) & (top1_p >= tau) & (margin1 >= margin) & not_noise & clean_prose
+        early = (clens >= 12) & (top1_p >= tau) & (margin1 >= margin) & not_noise & clean_prose
         casc_pred = np.where(early, pred1, blended_pred)
         acc = float((casc_pred == y).mean())
         s2_rate = float((~early).mean())

@@ -32,10 +32,11 @@ def compute_macro_f1(
 ) -> tuple[float, int, dict[str, dict[str, float]]]:
     """Compute macro-averaged F1 across classes present in gold.
 
-    For multi-label gold sets (e.g. shared cousin sentences), predicting any
-    accepted label counts as a TP for that predicted class; predicting outside
-    the accepted set counts as an FP for the predicted class and an FN for the
-    primary gold label (first element in deterministic order).
+    For multi-label gold sets (e.g. genuinely shared cousin sentences where any accepted
+    label is valid), predicting an accepted label attributes that sample's support and TP
+    to the predicted class (so valid cousin hits do not penalize the other twin's recall).
+    Predicting outside the accepted set counts as an FP for the predicted class and an FN
+    for the primary gold label (deterministic min).
     """
     tp: Counter[str] = Counter()
     fp: Counter[str] = Counter()
@@ -205,7 +206,9 @@ def compute_abstention_roc(
     """Compute partial ROC for abstention/noise detection (T7 positive vs clean negative).
 
     Abstention score is defined strictly from detector output:
-    - If detector predicts None / und_Zyyy / zxx_Zxxx: score = 2.0 (always abstains first)
+    - If detector predicts None: score = 2.0 (always abstains first)
+    - If detector predicts und_Zyyy / zxx_Zxxx: score = 1.0 + confidence in [1.0, 2.0]
+      (higher-confidence explicit noise predictions rank above lower-confidence ones)
     - Else if probability p is available: score = 1.0 - p (lower confidence => higher abstention score)
     - Else if is_reliable is False: score = 1.5 else 0.0.
     Also records the detector's out-of-the-box operating point (default abstention/unreliable flag).
@@ -329,7 +332,7 @@ def plot_partial_roc(
     roc_by_model: dict[str, dict[str, Any]],
     out_path: Path,
     *,
-    max_fpr: float = 0.05,
+    max_fpr: float = 0.10,
     title: str = "T7 Noise / Non-Language Abstention (Partial ROC, Low-FPR Region)",
     featured_models: Sequence[str] | None = None,
 ) -> None:
@@ -348,9 +351,12 @@ def plot_partial_roc(
         "#0891b2",  # cyan
         "#db2777",  # pink
         "#475569",  # slate
+        "#111827",  # charcoal (stands out for hero lect curve)
         "#65a30d",  # lime
+        "#ea580c",  # orange
+        "#9333ea",  # purple
     ]
-    linestyles = ["-", "-", "-", "--", "-", "-.", ":", "--", "-."]
+    linestyles = ["-", "-", "-", "--", "-", "-.", ":", "--", "-", "-.", ":", "--"]
 
     items = list(roc_by_model.items())
     if featured_models:
@@ -390,6 +396,10 @@ def plot_partial_roc(
             fpr_c = np.r_[fpr_c, max_fpr]
         color = palette[idx % len(palette)]
         ls = linestyles[idx % len(linestyles)]
+        is_hero = model_name == "lect_v05_rust_cascade"
+        if is_hero:
+            color = "#111827"
+            ls = "-"
         pauc = data.get("partial_auroc_10pct", 0.0)
         dp = data.get("default_point")
         dp_note = f", def={dp['fpr']*100:.1f}%/{dp['recall']*100:.0f}%" if dp else ""
@@ -399,8 +409,8 @@ def plot_partial_roc(
             label=f"{model_name} (pAUC@10%={pauc:.3f}{dp_note})",
             color=color,
             linestyle=ls,
-            linewidth=2.1,
-            zorder=4,
+            linewidth=2.7 if is_hero else 2.0,
+            zorder=6 if is_hero else 4,
         )
         if dp and dp["fpr"] <= max_fpr:
             ax.scatter(
@@ -409,27 +419,27 @@ def plot_partial_roc(
                 color=color,
                 edgecolor="#ffffff",
                 linewidth=1.3,
-                s=64,
-                zorder=5,
+                s=76 if is_hero else 60,
+                zorder=7 if is_hero else 5,
             )
         plotted += 1
 
     ax.set_xlim(0.0, max_fpr * 100.0)
-    ax.set_ylim(0.0, 103.0)
+    ax.set_ylim(0.0, 107.0)
     ax.set_xlabel("False Positive Rate on Clean Text (%)", fontsize=10.5)
     ax.set_ylabel("Noise / Undetermined Abstention Recall (%)", fontsize=10.5)
     ax.set_title(title, fontsize=11.5, pad=10)
 
-    # Layer 4 (topmost): region badge & legend placed outside right so zero curves are obscured
+    # Layer 4 (topmost): region badge placed above 100% line so zero curves are obscured
     ax.text(
         0.5,
-        98.0,
+        105.0,
         "FPR < 1%",
         fontsize=8.5,
         color="#0369a1",
         ha="center",
         va="top",
-        bbox={"boxstyle": "round,pad=0.25", "facecolor": "#ffffff", "edgecolor": "#bae6fd", "alpha": 0.96},
+        bbox={"boxstyle": "round,pad=0.22", "facecolor": "#ffffff", "edgecolor": "#bae6fd", "alpha": 0.96},
         zorder=10,
     )
     if plotted > 0:
@@ -456,7 +466,8 @@ def plot_length_decay(
     out_path: Path,
     *,
     metric_key: str = "covered_micro_acc",
-    title: str = "Accuracy vs. Input Length (Native Text, Shared-52 Languages)",
+    title: str = "Accuracy vs. Input Length (Native Text, Shared-54 Languages)",
+    featured_models: Sequence[str] | None = None,
 ) -> None:
     """Plot accuracy across length buckets with distinct colors and strict z-order."""
     import matplotlib
@@ -474,24 +485,40 @@ def plot_length_decay(
         "#7c3aed",  # violet
         "#0891b2",  # cyan
         "#db2777",  # pink
-        "#334155",  # slate
+        "#475569",  # slate
+        "#111827",  # charcoal
         "#65a30d",  # lime
+        "#ea580c",  # orange
+        "#9333ea",  # purple
     ]
-    linestyles = ["-", "-", "--", "--", "-", "-", "-", "-.", ":"]
-    markers = ["o", "s", "^", "v", "D", "P", "*", "X", "d"]
+    linestyles = ["-", "-", "--", "--", "-", "-", "-.", "--", "-", ":", "-.", ":"]
+    markers = ["o", "s", "^", "v", "D", "P", "*", "X", "o", "d", "p", "h"]
 
-    fig, ax = plt.subplots(figsize=(8.8, 5.2), dpi=160)
+    items = list(length_by_model.items())
+    if featured_models:
+        order = [m for m in featured_models if m in length_by_model]
+        items = [(m, length_by_model[m]) for m in order]
+
+    fig, (ax_full, ax_zoom) = plt.subplots(
+        1,
+        2,
+        figsize=(11.4, 4.9),
+        dpi=160,
+        gridspec_kw={"width_ratios": [1.05, 1.05], "wspace": 0.18},
+    )
     fig.patch.set_facecolor("#ffffff")
-    ax.set_facecolor("#f8fafc")
+    for ax in (ax_full, ax_zoom):
+        ax.set_facecolor("#f8fafc")
+        ax.set_axisbelow(True)
+        ax.grid(True, linestyle="--", linewidth=0.6, color="#cbd5e1", alpha=0.8, zorder=2)
+        for spine in ax.spines.values():
+            spine.set_color("#94a3b8")
+            spine.set_linewidth(0.9)
+            spine.set_zorder(2)
 
-    ax.set_axisbelow(True)
-    ax.grid(True, linestyle="--", linewidth=0.6, color="#cbd5e1", alpha=0.8, zorder=2)
-    for spine in ax.spines.values():
-        spine.set_color("#94a3b8")
-        spine.set_linewidth(0.9)
-        spine.set_zorder(2)
-
-    for idx, (model_name, buckets) in enumerate(length_by_model.items()):
+    handles = []
+    labels = []
+    for idx, (model_name, buckets) in enumerate(items):
         ys = []
         valid_x = []
         for i, bname in enumerate(bucket_names):
@@ -500,38 +527,52 @@ def plot_length_decay(
                 valid_x.append(xs[i])
                 ys.append(info[metric_key] * 100.0)
         if valid_x:
-            color = palette[idx % len(palette)]
-            ax.plot(
-                valid_x,
-                ys,
-                marker=markers[idx % len(markers)],
-                markersize=5.5,
-                linewidth=2.0,
-                linestyle=linestyles[idx % len(linestyles)],
-                color=color,
-                label=model_name,
-                zorder=4,
-            )
+            is_hero = model_name == "lect_v05_rust_cascade"
+            color = "#111827" if is_hero else palette[idx % len(palette)]
+            ls = "-" if is_hero else linestyles[idx % len(linestyles)]
+            kw = {
+                "marker": markers[idx % len(markers)],
+                "markersize": 6.2 if is_hero else 4.8,
+                "linewidth": 2.6 if is_hero else 1.8,
+                "linestyle": ls,
+                "color": color,
+                "zorder": 6 if is_hero else 4,
+            }
+            (line,) = ax_full.plot(valid_x, ys, label=model_name, **kw)
+            ax_zoom.plot(valid_x, ys, **kw)
+            handles.append(line)
+            labels.append(model_name)
 
-    ax.set_xticks(xs)
-    ax.set_xticklabels([f"{b} chars" for b in bucket_names], fontsize=9.5)
-    ax.set_ylim(40.0, 102.0)
-    ax.set_ylabel("Accuracy (%)", fontsize=10.5)
-    ax.set_title(title, fontsize=11.5, pad=10)
+    short_labels = ["1–10", "11–25", "26–60", "61–150", "151+"]
+    for ax in (ax_full, ax_zoom):
+        ax.set_xticks(xs)
+        ax.set_xticklabels(short_labels, fontsize=9.2)
+        ax.set_xlabel("Input Length (chars)", fontsize=9.8)
 
-    leg = ax.legend(
+    ax_full.set_ylim(55.0, 101.5)
+    ax_full.set_ylabel("Accuracy (%)", fontsize=10.2)
+    ax_full.set_title("Full Range (55%–101%)", fontsize=10.5, pad=6)
+    ax_full.axhspan(80.0, 100.5, color="#e0f2fe", alpha=0.28, zorder=1)
+
+    ax_zoom.set_ylim(80.0, 100.5)
+    ax_zoom.set_title("Top-End Zoom (80%–100%)", fontsize=10.5, pad=6)
+
+    fig.suptitle(title, fontsize=11.8, y=0.98)
+    leg = fig.legend(
+        handles,
+        labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.14),
+        bbox_to_anchor=(0.5, 0.02),
         ncol=3,
         frameon=True,
         facecolor="#ffffff",
         edgecolor="#cbd5e1",
         framealpha=0.98,
-        fontsize=8.5,
+        fontsize=8.6,
     )
     leg.set_zorder(10)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
+    fig.subplots_adjust(top=0.86, bottom=0.14, left=0.07, right=0.98)
     fig.savefig(out_path, format=out_path.suffix.lstrip(".") or "png", bbox_inches="tight")
     plt.close(fig)

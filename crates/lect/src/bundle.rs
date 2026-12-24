@@ -4,6 +4,8 @@ use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 #[cfg(not(target_arch = "wasm32"))]
+use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -11,10 +13,13 @@ use memmap2::Mmap;
 use serde::Deserialize;
 
 use crate::features::D_STRUCT;
+use crate::sha256::verify_sha256;
 
 const MAGIC: &[u8; 8] = b"LECT0001";
 const ALIGN: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_VERIFIED_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
@@ -132,6 +137,66 @@ impl LectBundle {
         Self::from_storage(BundleStorage::Mmap(mmap))
     }
 
+    /// Load and SHA-256 verify a `.lect` bundle from a single open file handle (zero TOCTOU).
+    ///
+    /// Reads the open file once into an owned 8-byte-aligned memory buffer (avoiding both
+    /// verify-then-reopen TOCTOU windows and `mmap` external-truncation UB/SIGBUS), verifies the
+    /// exact loaded bytes against `expected_sha256`, and parses the bundle from that buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_verified(path: &Path, expected_sha256: &str) -> Result<Self, String> {
+        let mut file =
+            File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        let hint_len = file
+            .metadata()
+            .ok()
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(0);
+        if hint_len > MAX_VERIFIED_BUNDLE_BYTES {
+            return Err(format!(
+                "Bundle {} ({hint_len} bytes) exceeds verified load limit ({MAX_VERIFIED_BUNDLE_BYTES} bytes)",
+                path.display()
+            ));
+        }
+        // Allocate ONE 8-byte-aligned backing buffer (with >= 1 byte slack for EOF check) so
+        // verified loading avoids a second 31 MB allocation and memcpy.
+        let init_bytes = hint_len.saturating_add(1).max(64 * 1024);
+        let mut words = vec![0u64; init_bytes.div_ceil(8)];
+        let mut total = 0usize;
+        let mut limited = (&mut file).take((MAX_VERIFIED_BUNDLE_BYTES as u64) + 1);
+        loop {
+            let cap_bytes = words.len() * 8;
+            if total == cap_bytes {
+                let new_bytes = cap_bytes
+                    .saturating_mul(2)
+                    .min(MAX_VERIFIED_BUNDLE_BYTES.saturating_add(8));
+                words.resize(new_bytes.div_ceil(8), 0u64);
+            }
+            // Safety: `words` owns `words.len() * 8` initialized writable bytes.
+            let buf = unsafe {
+                std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, words.len() * 8)
+            };
+            let n = limited
+                .read(&mut buf[total..])
+                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+            if total > MAX_VERIFIED_BUNDLE_BYTES {
+                return Err(format!(
+                    "Bundle {} exceeds verified load limit ({MAX_VERIFIED_BUNDLE_BYTES} bytes)",
+                    path.display()
+                ));
+            }
+        }
+        words.truncate(total.div_ceil(8));
+        words.shrink_to_fit();
+        // Safety: `words` owns at least `total` initialized bytes.
+        let raw = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, total) };
+        verify_sha256(raw, expected_sha256)?;
+        Self::from_storage(BundleStorage::Owned { words, len: total })
+    }
+
     /// Load a `.lect` bundle from in-memory bytes (copied into an 8-byte-aligned buffer).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut words = vec![0u64; bytes.len().div_ceil(8)];
@@ -146,6 +211,12 @@ impl LectBundle {
             words,
             len: bytes.len(),
         })
+    }
+
+    /// Verify in-memory bundle bytes against `expected_sha256` before loading.
+    pub fn from_bytes_verified(bytes: &[u8], expected_sha256: &str) -> Result<Self, String> {
+        verify_sha256(bytes, expected_sha256)?;
+        Self::from_bytes(bytes)
     }
 
     fn from_storage(storage: BundleStorage) -> Result<Self, String> {

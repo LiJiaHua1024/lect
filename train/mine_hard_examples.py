@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import re
@@ -310,7 +311,8 @@ def _mine_stream_one_lang(
         _add(fw_lines, "mine_fineweb2", "web")
 
     # Expand with natural short boundary crops (2-10 chars & 11-26 chars) for short-text mining!
-    rng = random.Random(seed + (abs(hash(label)) % 100000))
+    lbl_digest = int.from_bytes(hashlib.blake2b(label.encode("utf-8"), digest_size=4).digest(), "little")
+    rng = random.Random(seed + (lbl_digest % 100000))
     expanded: list[tuple[str, str, str]] = []
     for txt, src, trust in out:
         if len(txt) <= 80:

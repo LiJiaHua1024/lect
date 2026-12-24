@@ -26,6 +26,7 @@ struct ThreadWorkspace {
     s2: Stage2Workspace,
     logits1: Vec<f32>,
     logits2: Vec<f32>,
+    logits_acc: Vec<f32>,
     probs: Vec<f32>,
     order_scratch: Vec<(usize, f32)>,
     cand_valid: Vec<usize>,
@@ -173,6 +174,110 @@ fn select_top_k(probs: &[f32], k: usize, out: &mut Vec<(usize, f32)>) {
     out.sort_by(|a, b| b.1.total_cmp(&a.1));
 }
 
+/// Documents longer than this threshold (in Unicode scalar values) are evaluated via O(1)
+/// multi-window sampling (`160` chars/window: 3 windows for `< 2.4 KB`, 5 windows for `>= 2.4 KB`)
+/// so all 5 Stage-1 n-gram granularities fit inside `DEFAULT_MAX_HASHES = 384`, structural features
+/// (`st[37]`, `st[41..42]`) remain inside the model's calibrated training distribution, and runtime
+/// stays O(1) even on multi-megabyte documents.
+const LONG_DOC_TRIGGER_CHARS: usize = 600;
+const LONG_DOC_WINDOW_CHARS: usize = 160;
+
+/// Fast O(1)-early-exit check matching whether `normalize_homoglyphs_into(text)` would be all
+/// Python whitespace, without allocating or scanning entire megabyte inputs.
+#[inline]
+fn is_effectively_blank(text: &str) -> bool {
+    text.chars()
+        .all(|c| is_py_whitespace(c) || matches!(c as u32, 0x00AD | 0x200B | 0x2060 | 0xFEFF))
+}
+
+#[inline]
+fn slice_forward_window(text: &str, approx_byte: usize, max_chars: usize) -> &str {
+    let len = text.len();
+    if len == 0 {
+        return "";
+    }
+    let mut start = approx_byte.min(len);
+    while start < len && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if start >= len {
+        return "";
+    }
+    // If landing mid-word inside a document, nudge forward to the next word boundary (within 32 bytes)
+    // so we don't feed a chopped leading word fragment into n-gram hashing.
+    if start > 0 {
+        let tail = &text[start..];
+        let mut scan_limit = tail.len().min(32);
+        while scan_limit > 0 && !tail.is_char_boundary(scan_limit) {
+            scan_limit -= 1;
+        }
+        let prefix = &tail[..scan_limit];
+        if let Some((ws_off, ws_ch)) = prefix.char_indices().find(|&(_, c)| is_py_whitespace(c)) {
+            let mut next_start = start + ws_off + ws_ch.len_utf8();
+            while next_start < len {
+                let Some(ch) = text[next_start..].chars().next() else {
+                    break;
+                };
+                if !is_py_whitespace(ch) {
+                    break;
+                }
+                next_start += ch.len_utf8();
+            }
+            if next_start < len {
+                start = next_start;
+            }
+        }
+    }
+    let mut end = start;
+    for (cnt, (off, ch)) in text[start..].char_indices().enumerate() {
+        if cnt >= max_chars {
+            break;
+        }
+        end = start + off + ch.len_utf8();
+    }
+    &text[start..end]
+}
+
+#[inline]
+fn slice_tail_window(text: &str, max_chars: usize) -> &str {
+    let mut start = text.len();
+    for (cnt, (off, _)) in text.char_indices().rev().enumerate() {
+        start = off;
+        if cnt + 1 >= max_chars {
+            break;
+        }
+    }
+    &text[start..]
+}
+
+#[inline]
+fn sample_long_windows(text: &str) -> ([&str; 5], usize) {
+    let n = text.len();
+    if n >= 2_400 {
+        (
+            [
+                slice_forward_window(text, n / 10, LONG_DOC_WINDOW_CHARS),
+                slice_forward_window(text, (n * 3) / 10, LONG_DOC_WINDOW_CHARS),
+                slice_forward_window(text, n / 2, LONG_DOC_WINDOW_CHARS),
+                slice_forward_window(text, (n * 7) / 10, LONG_DOC_WINDOW_CHARS),
+                slice_forward_window(text, (n * 85) / 100, LONG_DOC_WINDOW_CHARS),
+            ],
+            5,
+        )
+    } else {
+        (
+            [
+                slice_forward_window(text, 0, LONG_DOC_WINDOW_CHARS),
+                slice_forward_window(text, n / 2, LONG_DOC_WINDOW_CHARS),
+                slice_tail_window(text, LONG_DOC_WINDOW_CHARS),
+                "",
+                "",
+            ],
+            3,
+        )
+    }
+}
+
 pub struct LectEngine {
     bundle: LectBundle,
     s1: Stage1Spans,
@@ -191,8 +296,19 @@ impl LectEngine {
         Self::from_bundle(bundle)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_verified(path: &Path, expected_sha256: &str) -> Result<Self, String> {
+        let bundle = LectBundle::open_verified(path, expected_sha256)?;
+        Self::from_bundle(bundle)
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let bundle = LectBundle::from_bytes(bytes)?;
+        Self::from_bundle(bundle)
+    }
+
+    pub fn from_bytes_verified(bytes: &[u8], expected_sha256: &str) -> Result<Self, String> {
+        let bundle = LectBundle::from_bytes_verified(bytes, expected_sha256)?;
         Self::from_bundle(bundle)
     }
 
@@ -263,13 +379,12 @@ impl LectEngine {
     }
 
     /// Core routing returning `(rel_thresh, noise_prob, used_stage2, probs_ready)` inside thread workspace.
-    fn compute_routed(
+    fn compute_routed_single(
         &self,
         text: &str,
         mode: InferenceMode,
         ws: &mut ThreadWorkspace,
     ) -> (f32, Option<f32>, bool, bool) {
-        self.total_calls.fetch_add(1, Ordering::Relaxed);
         let h = &self.bundle.header;
 
         let clean_text =
@@ -339,6 +454,137 @@ impl LectEngine {
         (rel_th, noise_p, true, false)
     }
 
+    fn compute_routed_long(
+        &self,
+        text: &str,
+        mode: InferenceMode,
+        ws: &mut ThreadWorkspace,
+    ) -> Option<(f32, Option<f32>, bool, bool)> {
+        let h = &self.bundle.header;
+        let n_classes = h.num_classes;
+        let (windows, n_slots) = sample_long_windows(text);
+        let mid_slot = n_slots / 2;
+
+        ws.logits_acc.clear();
+        ws.logits_acc.resize(n_classes, 0.0f32);
+        let mut n_valid = 0usize;
+        let mut n_clean_prose = 0usize;
+        let mut rep_win_idx = 0usize;
+        let mut rep_prose_idx: Option<usize> = None;
+
+        for (wi, &win) in windows[..n_slots].iter().enumerate() {
+            if is_effectively_blank(win) {
+                continue;
+            }
+            let clean_w =
+                normalize_homoglyphs_into(win, &mut ws.homoglyph_buf, &mut ws.homoglyph_chars);
+            let (st_feats, _) = extract_struct_features(clean_w, &mut ws.feat);
+            let is_clean = looks_like_clean_prose(&st_feats);
+            if is_clean {
+                n_clean_prose += 1;
+                if rep_prose_idx.is_none() || wi == mid_slot {
+                    rep_prose_idx = Some(wi);
+                }
+            }
+            extract_hash_ids_into(clean_w, self.s1.num_buckets, DEFAULT_MAX_HASHES, &mut ws.feat);
+            self.s1
+                .forward(&self.bundle, &ws.feat.hash_ids, &st_feats, &mut ws.s1, &mut ws.logits1);
+            for (acc, &l) in ws.logits_acc.iter_mut().zip(ws.logits1.iter()) {
+                *acc += l;
+            }
+            if n_valid == 0 || wi == mid_slot {
+                rep_win_idx = wi;
+            }
+            n_valid += 1;
+        }
+
+        if n_valid == 0 {
+            return None;
+        }
+
+        let inv = 1.0f32 / (n_valid as f32);
+        ws.logits1.resize(n_classes, 0.0f32);
+        for (dst, &sum) in ws.logits1.iter_mut().zip(ws.logits_acc.iter()) {
+            *dst = sum * inv;
+        }
+
+        if mode == InferenceMode::Fast || self.s2.is_none() {
+            return Some((h.stage1.rel_thresh, None, false, false));
+        }
+
+        let s2 = self.s2.as_ref().unwrap();
+        let casc = &h.cascade;
+        let all_clean_prose = n_clean_prose == n_valid;
+
+        if mode == InferenceMode::Auto && all_clean_prose {
+            softmax_into(&ws.logits1, &mut ws.probs);
+            let mut best_i = 0usize;
+            let mut p1 = -1.0f32;
+            let mut p2 = -1.0f32;
+            for (i, &p) in ws.probs.iter().enumerate() {
+                if p > p1 {
+                    p2 = p1;
+                    p1 = p;
+                    best_i = i;
+                } else if p > p2 {
+                    p2 = p;
+                }
+            }
+            let is_special = Some(best_i) == self.zxx_idx || Some(best_i) == self.und_idx;
+            if p1 >= casc.tau && (p1 - p2) >= casc.margin && !is_special {
+                return Some((h.stage1.rel_thresh, None, false, true));
+            }
+        }
+
+        // Run Stage-2 once on the representative in-distribution window: if a majority of windows
+        // are clean prose, prefer a prose window so embedded Markdown tables/URLs don't hijack
+        // Stage-2; otherwise inspect the middle body window so pure code/logs are cleanly rejected.
+        let s2_win_idx = if n_clean_prose * 2 >= n_valid {
+            rep_prose_idx.unwrap_or(rep_win_idx)
+        } else {
+            rep_win_idx
+        };
+        self.stage2_calls.fetch_add(1, Ordering::Relaxed);
+        let rep_clean = normalize_homoglyphs_into(
+            windows[s2_win_idx],
+            &mut ws.homoglyph_buf,
+            &mut ws.homoglyph_chars,
+        );
+        let (st_feats, _) = extract_struct_features(rep_clean, &mut ws.feat);
+        extract_var_byte_ids_into(rep_clean, s2.max_bytes, &mut ws.feat);
+        let noise_p = s2.forward(&self.bundle, &ws.feat.byte_ids, &st_feats, &mut ws.s2, &mut ws.logits2);
+        let w1 = casc.s1_weight;
+        let w2 = 1.0 - w1;
+        for (l1, &l2) in ws.logits1.iter_mut().zip(ws.logits2.iter()) {
+            *l1 = w1 * (*l1) + w2 * l2;
+        }
+        let rel_th = h
+            .stage2
+            .as_ref()
+            .map(|m| m.rel_thresh)
+            .unwrap_or(h.stage1.rel_thresh);
+        Some((rel_th, noise_p, true, false))
+    }
+
+    fn compute_routed(
+        &self,
+        text: &str,
+        mode: InferenceMode,
+        ws: &mut ThreadWorkspace,
+    ) -> (f32, Option<f32>, bool, bool) {
+        self.total_calls.fetch_add(1, Ordering::Relaxed);
+        if mode != InferenceMode::Stage2Only
+            && text.len() > LONG_DOC_TRIGGER_CHARS
+            && text.chars().nth(LONG_DOC_TRIGGER_CHARS).is_some()
+        {
+            if let Some(res) = self.compute_routed_long(text, mode, ws) {
+                return res;
+            }
+            return self.compute_routed_single(text.trim(), mode, ws);
+        }
+        self.compute_routed_single(text, mode, ws)
+    }
+
     #[inline]
     fn pack_indexed(
         pairs: &[(usize, f32)],
@@ -386,11 +632,9 @@ impl LectEngine {
             let mut guard = cell.borrow_mut();
             let ws = &mut *guard;
 
-            // Fast abstention on empty / whitespace-only / zero-width-only strings so zero-evidence
-            // inputs never fall through to Stage-1 bucket-0 bias predictions.
-            let clean_check =
-                normalize_homoglyphs_into(text, &mut ws.homoglyph_buf, &mut ws.homoglyph_chars);
-            if clean_check.chars().all(is_py_whitespace) {
+            // Fast O(1)-early-exit abstention on empty / whitespace-only / zero-width-only strings
+            // so zero-evidence inputs never fall through to Stage-1 bucket-0 bias predictions.
+            if is_effectively_blank(text) {
                 self.total_calls.fetch_add(1, Ordering::Relaxed);
                 let fallback_idx = self.und_idx.or(self.zxx_idx).unwrap_or(0);
                 if let Some(cands) = candidates {

@@ -23,9 +23,22 @@ import requests
 from huggingface_hub import hf_hub_download
 
 from bench.metrics import Prediction
-from bench.taxonomy import ISO3_TO_ISO1, canonicalize_general, normalize_raw_label
+from bench.taxonomy import (
+    ISO3_TO_ISO1,
+    MACRO_LANG_MAP,
+    NON_LATIN_NATIVE_LANGS,
+    canonicalize_general,
+    normalize_raw_label,
+)
 
 MODELS_DIR = Path(__file__).resolve().parent / "models"
+
+
+def _is_romanized_candidate(label: str) -> bool:
+    if not label.endswith("_Latn"):
+        return False
+    lang = label.split("_", 1)[0]
+    return lang in NON_LATIN_NATIVE_LANGS or MACRO_LANG_MAP.get(lang, lang) in NON_LATIN_NATIVE_LANGS
 
 
 def _download_file(url: str, dest: Path) -> Path:
@@ -64,17 +77,33 @@ class DetectorAdapter(ABC):
         text: str,
         candidates: list[str],
     ) -> Prediction:
-        """Predict restricting/re-ranking to given canonical candidate labels."""
+        """Predict restricting/re-ranking to given canonical candidate labels.
+
+        Returns an explicit abstention (`pred=None`) if no candidate matches the model's
+        ranked output, rather than returning an out-of-set prediction.
+        """
         pred = self.predict_one(sample_id, text)
-        if not pred.top_k:
-            return pred
         cand_general = {canonicalize_general(c): c for c in candidates}
         cand_set = set(candidates)
+        if not pred.top_k:
+            if pred.pred in cand_set:
+                return pred
+            if pred.pred is not None:
+                cg = canonicalize_general(pred.pred)
+                if cg in cand_general and not _is_romanized_candidate(cand_general[cg]):
+                    return Prediction(
+                        sample_id=sample_id,
+                        pred=cand_general[cg],
+                        prob=pred.prob,
+                        top_k=pred.top_k,
+                        raw_label=pred.raw_label,
+                    )
+            return Prediction(sample_id=sample_id, pred=None, prob=0.0, top_k=pred.top_k, raw_label=pred.raw_label)
         for lbl, prob in pred.top_k:
             if lbl in cand_set:
                 return Prediction(sample_id=sample_id, pred=lbl, prob=prob, top_k=pred.top_k, raw_label=pred.raw_label)
             cg = canonicalize_general(lbl)
-            if cg in cand_general and not cand_general[cg].endswith("_Latn"):
+            if cg in cand_general and not _is_romanized_candidate(cand_general[cg]):
                 return Prediction(
                     sample_id=sample_id,
                     pred=cand_general[cg],
@@ -82,7 +111,7 @@ class DetectorAdapter(ABC):
                     top_k=pred.top_k,
                     raw_label=pred.raw_label,
                 )
-        return pred
+        return Prediction(sample_id=sample_id, pred=None, prob=0.0, top_k=pred.top_k, raw_label=pred.raw_label)
 
 
 class EldcAdapter(DetectorAdapter):
@@ -149,7 +178,7 @@ class EldcAdapter(DetectorAdapter):
             if i1 and i1 in valid_iso1 and i1 not in iso1_set:
                 iso1_set.append(i1)
         if not iso1_set:
-            return self.predict_one(sample_id, text)
+            return Prediction(sample_id=sample_id, pred=None, prob=0.0, is_reliable=False, top_k=[])
         key = tuple(sorted(iso1_set))
         sub = self._subset_cache.get(key)
         if sub is None:
@@ -313,7 +342,7 @@ class FastTextBaseAdapter(DetectorAdapter):
             return Prediction(sample_id=sample_id, pred="und_Zyyy", prob=0.0, is_reliable=False, top_k=[])
         raw_labels, probs = self._model.predict(cleaned, k=-1, threshold=-1.0)
         cand_set = set(candidates)
-        cand_general = {canonicalize_general(c): c for c in candidates if not (c.endswith("_Latn") and canonicalize_general(c).endswith("_Latn"))}
+        cand_general = {canonicalize_general(c): c for c in candidates if not _is_romanized_candidate(c)}
         matched: list[tuple[str, float, str]] = []
         for rl, pr in zip(raw_labels, probs):
             nl = normalize_raw_label(rl)
@@ -326,7 +355,7 @@ class FastTextBaseAdapter(DetectorAdapter):
                 if cg in cand_general:
                     matched.append((cand_general[cg], float(pr), rl))
         if not matched:
-            return self.predict_one(sample_id, text)
+            return Prediction(sample_id=sample_id, pred=None, prob=0.0, is_reliable=False, top_k=[])
         denom = sum(p for _, p, _ in matched) or 1.0
         best_lbl, best_p, best_raw = matched[0]
         return Prediction(
@@ -357,7 +386,7 @@ class OpenLIDv3Adapter(FastTextBaseAdapter):
         super().__init__(name="openlid_v3", display_name="OpenLID-v3 (HPLT 2026, 194 langs + zxx)")
 
     def _ensure_model_path(self) -> Path:
-        p = hf_hub_download("HPLT/OpenLID-v3", "openlid-v3.bin", revision="6b956048")
+        p = hf_hub_download("HPLT/OpenLID-v3", "openlid-v3.bin", revision="6b9560483e17e42f48d86cebf22b4b58dffeaa70")
         return Path(p)
 
 
@@ -368,7 +397,7 @@ class GlotLIDAdapter(FastTextBaseAdapter):
         super().__init__(name=f"glotlid_{ver}", display_name=f"GlotLID {ver} (fastText, 2100+ labels)")
 
     def _ensure_model_path(self) -> Path:
-        p = hf_hub_download("cis-lmu/glotlid", self.filename, revision="bd7574ed")
+        p = hf_hub_download("cis-lmu/glotlid", self.filename, revision="bd7574ed2482e425aea09d7df709e7618b72f8d9")
         return Path(p)
 
 
@@ -440,7 +469,7 @@ class Py3LangidAdapter(DetectorAdapter):
             elif cg in valid and cg not in matched_codes:
                 matched_codes.append(cg)
         if not matched_codes:
-            return self.predict_one(sample_id, text)
+            return Prediction(sample_id=sample_id, pred=None, prob=0.0, is_reliable=False, top_k=[])
         key = tuple(sorted(matched_codes))
         ident = self._subset_cache.get(key)
         if ident is None:
@@ -561,11 +590,11 @@ class LectNativeAdapter(DetectorAdapter):
                 back_map[lbl] = cand_exact[sc]
             else:
                 cg = canonicalize_general(lbl)
-                if cg in cand_gen and not cand_gen[cg].endswith("_Latn"):
+                if cg in cand_gen and not _is_romanized_candidate(cand_gen[cg]):
                     internal_cands.append(lbl)
                     back_map[lbl] = cand_gen[cg]
         if not internal_cands:
-            return self.predict_one(sample_id, text)
+            return Prediction(sample_id=sample_id, pred=None, prob=0.0, is_reliable=False, top_k=[])
         lbl, prob, is_rel, _, top_k = self._engine.detect(
             text, mode=self._mode, top_k=10, candidates=internal_cands
         )
@@ -712,6 +741,34 @@ def build_registry() -> dict[str, DetectorAdapter]:
                 bundle_v04,
                 "auto",
                 "lect v0.4 (Rust native Cascade 1M UINT4 + FP16 KD CNN, 31.4 MB, 122 langs)",
+            )
+        )
+    bundle_v05 = repo_root / "models" / "lect_v05.lect"
+    bundle_v05_fast = repo_root / "models" / "lect_v05_fast.lect"
+    if bundle_v05_fast.exists():
+        adapters.append(
+            LectNativeAdapter(
+                "lect_v05_rust_fast",
+                bundle_v05_fast,
+                "fast",
+                "lect v0.5 (Rust native fast / 1M UINT4 3-Way Exact-LSE KD Stage-1, 28.2 MB, 122 langs)",
+            )
+        )
+    if bundle_v05.exists():
+        adapters.append(
+            LectNativeAdapter(
+                "lect_v05_rust_stage2",
+                bundle_v05,
+                "stage2",
+                "lect v0.5 (Rust native Stage-2 FP16 3-Way Exact-LSE KD ByteCNN, 122 langs)",
+            )
+        )
+        adapters.append(
+            LectNativeAdapter(
+                "lect_v05_rust_cascade",
+                bundle_v05,
+                "auto",
+                "lect v0.5 (Rust native Cascade 1M UINT4 + FP16 3-Way KD CNN, 31.4 MB, 122 langs)",
             )
         )
     try:

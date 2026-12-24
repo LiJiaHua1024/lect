@@ -167,10 +167,11 @@ _SUB_NOISE_RE = re.compile(
 class HttpRangeFile(io.RawIOBase):
     """Minimal seekable HTTP Range file wrapper for zero-full-download Parquet reading."""
 
-    def __init__(self, url: str, timeout: int = 30) -> None:
+    def __init__(self, url: str, timeout: int = 30, max_bytes: int | None = None) -> None:
         self._timeout = timeout
+        self._max_bytes = max_bytes
         self._sess = requests.Session()
-        self._sess.headers.update({"User-Agent": "lect-trainer/0.2"})
+        self._sess.headers.update({"User-Agent": "lect-trainer/0.5"})
         head = self._sess.head(url, allow_redirects=True, timeout=timeout)
         head.raise_for_status()
         self.resolved_url = head.url
@@ -201,6 +202,11 @@ class HttpRangeFile(io.RawIOBase):
         if n == 0 or self.pos >= self.size:
             return b""
         end = self.size - 1 if n < 0 else min(self.size - 1, self.pos + n - 1)
+        expected_len = end - self.pos + 1
+        if self._max_bytes is not None and (self.bytes_read + expected_len) > self._max_bytes:
+            raise OSError(
+                f"HTTP range read budget exceeded ({self.bytes_read + expected_len} > {self._max_bytes} bytes)"
+            )
         for attempt in range(3):
             try:
                 r = self._sess.get(
@@ -209,7 +215,24 @@ class HttpRangeFile(io.RawIOBase):
                     timeout=self._timeout,
                 )
                 r.raise_for_status()
-                data = r.content
+                if r.status_code == 206:
+                    cr = r.headers.get("Content-Range", "")
+                    m = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", cr.strip())
+                    if not m or int(m.group(1)) != self.pos or int(m.group(2)) != end:
+                        raise OSError(
+                            f"Unexpected Content-Range header {cr!r} for bytes={self.pos}-{end}"
+                        )
+                    data = r.content
+                elif r.status_code == 200 and self.pos == 0 and end == self.size - 1:
+                    data = r.content
+                else:
+                    raise OSError(
+                        f"Expected HTTP 206 Partial Content for bytes={self.pos}-{end}, got {r.status_code}"
+                    )
+                if len(data) != expected_len:
+                    raise OSError(
+                        f"Range length mismatch for bytes={self.pos}-{end}: got {len(data)}, expected {expected_len}"
+                    )
                 self.pos += len(data)
                 self.bytes_read += len(data)
                 return data
@@ -242,7 +265,7 @@ def _stream_opus100_parquet(
     collected: list[str] = []
     seen: set[str] = set()
     try:
-        f = HttpRangeFile(url)
+        f = HttpRangeFile(url, max_bytes=max_bytes)
     except requests.RequestException:
         return []
     try:
@@ -285,11 +308,12 @@ def _stream_web_parquet(
     min_score: float = 0.85,
     max_bytes: int = 85 * 1024 * 1024,
     seen: set[str] | None = None,
-) -> list[str]:
-    collected: list[str] = []
+    return_doc_ids: bool = False,
+) -> list[Any]:
+    collected: list[Any] = []
     seen_local = seen if seen is not None else set()
     try:
-        f = HttpRangeFile(url)
+        f = HttpRangeFile(url, max_bytes=max_bytes)
     except requests.RequestException:
         return []
     try:
@@ -299,6 +323,7 @@ def _stream_web_parquet(
         if score_col and score_col in avail:
             cols.append(score_col)
 
+        doc_counter = 0
         for rg in range(pf.num_row_groups):
             if len(collected) >= target_count or f.bytes_read >= max_bytes:
                 break
@@ -306,12 +331,14 @@ def _stream_web_parquet(
             texts = tbl["text"].to_pylist()
             scores = tbl[score_col].to_pylist() if (score_col and score_col in cols) else [None] * len(texts)
             for doc_text, sc in zip(texts, scores, strict=False):
+                doc_counter += 1
                 if not doc_text:
                     continue
                 if sc is not None:
                     val = float(sc[0]) if isinstance(sc, list) and sc else float(sc)
                     if val < min_score:
                         continue
+                doc_id = f"rg{rg}_d{doc_counter}"
                 taken_doc = 0
                 for para in str(doc_text).splitlines():
                     para = _WS_RE.sub(" ", para).strip()
@@ -326,7 +353,7 @@ def _stream_web_parquet(
                     if key in seen_local:
                         continue
                     seen_local.add(key)
-                    collected.append(para)
+                    collected.append((para, doc_id) if return_doc_ids else para)
                     taken_doc += 1
                     if len(collected) >= target_count:
                         return collected
@@ -421,10 +448,16 @@ def fetch_native_language(
         for dcode in DIALECTAL_ARABIC_CODES:
             d_url = f"https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/resolve/main/data/{dcode}/train/000_00000.parquet"
             d_lines = _stream_web_parquet(
-                d_url, "ara_Arab", per_dial, score_col="language_score", min_score=0.82, seen=seen_keys
+                d_url,
+                "ara_Arab",
+                per_dial,
+                score_col="language_score",
+                min_score=0.82,
+                seen=seen_keys,
+                return_doc_ids=True,
             )
-            for s in d_lines:
-                rows.append({"text": s, "src": f"fineweb2_{dcode}"})
+            for s, did in d_lines:
+                rows.append({"text": s, "src": f"fineweb2_{dcode}", "doc_id": f"fw2_{dcode}_{did}"})
 
     # 2. Clean web prose from HPLT2 (multi-shard capable)
     min_sc = 0.92 if label in HIGH_PURITY_COUSINS else 0.86
@@ -440,14 +473,22 @@ def fetch_native_language(
                 pq_paths.extend(_list_parquets_in_hplt(api, d, limit=3))
                 if len(pq_paths) >= 3:
                     break
-            for pq_path in pq_paths[:3]:
+            for pq_idx, pq_path in enumerate(pq_paths[:3]):
                 need = target - len(rows)
                 if need <= 0:
                     break
                 url = f"https://huggingface.co/datasets/HPLT/HPLT2.0_cleaned/resolve/main/{pq_path}"
-                lines = _stream_web_parquet(url, label, need, score_col="prob", min_score=min_sc, seen=seen_keys)
-                for s in lines:
-                    rows.append({"text": s, "src": "hplt2"})
+                lines = _stream_web_parquet(
+                    url,
+                    label,
+                    need,
+                    score_col="prob",
+                    min_score=min_sc,
+                    seen=seen_keys,
+                    return_doc_ids=True,
+                )
+                for s, did in lines:
+                    rows.append({"text": s, "src": "hplt2", "doc_id": f"hplt_{pq_idx}_{did}"})
 
     # 3. FineWeb-2 fallback for lat_Latn, srp_Latn, or any low-yield HPLT2 language (e.g. mon_Cyrl)
     if len(rows) < int(target * 0.85):
@@ -455,9 +496,17 @@ def fetch_native_language(
         fw_url = f"https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/resolve/main/data/{fw_code}/train/000_00000.parquet"
         fw_min = 0.72 if label in ("srp_Latn", "mon_Cyrl") else 0.82
         need = target - len(rows)
-        lines = _stream_web_parquet(fw_url, label, need, score_col="language_score", min_score=fw_min, seen=seen_keys)
-        for s in lines:
-            rows.append({"text": s, "src": "fineweb2"})
+        lines = _stream_web_parquet(
+            fw_url,
+            label,
+            need,
+            score_col="language_score",
+            min_score=fw_min,
+            seen=seen_keys,
+            return_doc_ids=True,
+        )
+        for s, did in lines:
+            rows.append({"text": s, "src": "fineweb2", "doc_id": f"fw2_{did}"})
 
     _write_raw_cache(cache_path, rows)
     return label, rows
@@ -499,6 +548,82 @@ def _rom_colloquial_jitter(text: str, rng: random.Random) -> str:
     return " ".join(s.split())
 
 
+def split_rows_doc_disjoint(
+    clean_rows: list[dict[str, str]],
+    *,
+    dev_ratio: float = 0.025,
+    rng: random.Random,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Split rows into (dev_rows, train_rows) keeping all paragraphs from the same doc_id together.
+
+    Also guards tiny classes (<=50 rows) so train_rows is never left empty.
+    """
+    n_total = len(clean_rows)
+    if n_total == 0:
+        return [], []
+    if n_total == 1:
+        return [], list(clean_rows)
+
+    groups_map: dict[str, list[dict[str, str]]] = {}
+    for idx, r in enumerate(clean_rows):
+        did = r.get("doc_id")
+        gkey = f"doc:{did}" if did else f"row:{idx}"
+        groups_map.setdefault(gkey, []).append(r)
+
+    groups = list(groups_map.values())
+    rng.shuffle(groups)
+    if len(groups) == 1:
+        return [], list(clean_rows)
+
+    if n_total <= 50:
+        target_dev = max(1, min(n_total - 1, round(n_total * 0.2)))
+    else:
+        target_dev = max(40, min(1200, int(n_total * dev_ratio)))
+        target_dev = min(target_dev, n_total - max(1, int(n_total * 0.5)))
+    max_dev = max(1, n_total // 2)
+
+    dev_rows: list[dict[str, str]] = []
+    train_rows: list[dict[str, str]] = []
+    for gi, grp in enumerate(groups):
+        remaining_groups = len(groups) - gi - 1
+        if (
+            len(dev_rows) < target_dev
+            and (len(dev_rows) + len(grp) <= max_dev or len(dev_rows) == 0)
+            and (len(train_rows) > 0 or remaining_groups > 0)
+        ):
+            dev_rows.extend(grp)
+        else:
+            train_rows.extend(grp)
+    return dev_rows, train_rows
+
+
+def split_dev_select_cal(
+    dev_records: list[dict[str, Any]],
+    *,
+    seed: int = 20261212,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically split dev_records 50/50 stratified by (label, kind) into (val_select, val_cal)."""
+    rng = random.Random(seed)
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for rec in dev_records:
+        key = (str(rec.get("label", "")), str(rec.get("kind", "")))
+        buckets.setdefault(key, []).append(rec)
+    val_select: list[dict[str, Any]] = []
+    val_cal: list[dict[str, Any]] = []
+    for key in sorted(buckets):
+        grp = list(buckets[key])
+        rng.shuffle(grp)
+        mid = len(grp) // 2
+        if len(grp) == 1:
+            val_select.append(grp[0])
+        else:
+            val_select.extend(grp[:mid])
+            val_cal.extend(grp[mid:])
+    rng.shuffle(val_select)
+    rng.shuffle(val_cal)
+    return val_select, val_cal
+
+
 def build_corpus(
     out_dir: Path,
     *,
@@ -520,6 +645,7 @@ def build_corpus(
     gemini_dir: Path | None = None,
     gemini_v03_dir: Path | None = None,
     gemini_v04_dir: Path | None = None,
+    gemini_v05_dir: Path | None = None,
 ) -> None:
     t0 = time.perf_counter()
     refresh_set = refresh_labels or set()
@@ -572,10 +698,18 @@ def build_corpus(
     total_raw_checked = 0
 
     dirty_exclusions: set[tuple[str, str]] = set()
-    if gemini_v04_dir is not None and (gemini_v04_dir / "task_c_audit_dirty_exclusions.jsonl.zst").exists():
-        for rec in _load_jsonl_zst(gemini_v04_dir / "task_c_audit_dirty_exclusions.jsonl.zst"):
-            dirty_exclusions.add((str(rec["raw_label"]), str(rec["text"]).strip().casefold()))
-        print(f"  Loaded {len(dirty_exclusions):,} Gemini v0.4 audited dirty-label exclusions.", flush=True)
+    for gdir, fname, tag in (
+        (gemini_v04_dir, "task_c_audit_dirty_exclusions.jsonl.zst", "v0.4"),
+        (gemini_v05_dir, "wave1_audit_dirty_exclusions.jsonl.zst", "v0.5"),
+    ):
+        if gdir is not None and (gdir / fname).exists():
+            before_excl = len(dirty_exclusions)
+            for rec in _load_jsonl_zst(gdir / fname):
+                dirty_exclusions.add((str(rec["raw_label"]), str(rec["text"]).strip().casefold()))
+            print(
+                f"  Loaded {len(dirty_exclusions) - before_excl:,} Gemini {tag} audited dirty-label exclusions.",
+                flush=True,
+            )
 
     dirty_dropped_raw = 0
     for lbl in sorted(V1_CORE_NATIVE_LABELS):
@@ -590,10 +724,9 @@ def build_corpus(
                 decontam_dropped_raw += 1
                 continue
             clean_rows.append(r)
-        rng.shuffle(clean_rows)
-        n_dev = max(40, min(1200, int(len(clean_rows) * dev_ratio)))
-        dev_pool[lbl] = clean_rows[:n_dev]
-        train_pool[lbl] = clean_rows[n_dev:]
+        dev_rows_l, train_rows_l = split_rows_doc_disjoint(clean_rows, dev_ratio=dev_ratio, rng=rng)
+        dev_pool[lbl] = dev_rows_l
+        train_pool[lbl] = train_rows_l
 
     print(
         f"  Checked {total_raw_checked:,} raw lines -> dropped {decontam_dropped_raw:,} contaminated "
@@ -620,6 +753,10 @@ def build_corpus(
     gemini_v04_lex_dev: list[dict[str, Any]] = []
     gemini_v04_gap_train: list[dict[str, Any]] = []
     gemini_v04_gap_dev: list[dict[str, Any]] = []
+    gemini_v05_und_train: list[dict[str, Any]] = []
+    gemini_v05_und_dev: list[dict[str, Any]] = []
+    gemini_v05_ent_train: list[dict[str, Any]] = []
+    gemini_v05_ent_dev: list[dict[str, Any]] = []
     gemini_rom_train_counts: Counter[str] = Counter()
 
     def _split_gemini(rows: list[dict[str, Any]], dev_frac: float = 0.08) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -674,6 +811,41 @@ def build_corpus(
             gemini_v04_gap_train, gemini_v04_gap_dev = _split_gemini(gap_latn_raw)
         if (gemini_v04_dir / "task_c_audit_gold.jsonl.zst").exists():
             adj_combined_raw.extend(_load_jsonl_zst(gemini_v04_dir / "task_c_audit_gold.jsonl.zst"))
+
+    if gemini_v05_dir is not None and gemini_v05_dir.exists():
+        if (gemini_v05_dir / "wave1_audit_gold.jsonl.zst").exists():
+            adj_combined_raw.extend(_load_jsonl_zst(gemini_v05_dir / "wave1_audit_gold.jsonl.zst"))
+        if (gemini_v05_dir / "wave2_romanized.jsonl.zst").exists():
+            rom_combined_raw.extend(_load_jsonl_zst(gemini_v05_dir / "wave2_romanized.jsonl.zst"))
+        if (gemini_v05_dir / "wave3_lexicon.jsonl.zst").exists():
+            v05_lex_tr, v05_lex_dv = _split_gemini(_load_jsonl_zst(gemini_v05_dir / "wave3_lexicon.jsonl.zst"))
+            gemini_v04_lex_train.extend(v05_lex_tr)
+            gemini_v04_lex_dev.extend(v05_lex_dv)
+        if (gemini_v05_dir / "wave4_cousin_ascii.jsonl.zst").exists():
+            v05_w4_tr, v05_w4_dv = _split_gemini(_load_jsonl_zst(gemini_v05_dir / "wave4_cousin_ascii.jsonl.zst"))
+            gemini_v04_gap_train.extend(v05_w4_tr)
+            gemini_v04_gap_dev.extend(v05_w4_dv)
+        if (gemini_v05_dir / "wave5_mixed.jsonl.zst").exists():
+            v05_w5_tr, v05_w5_dv = _split_gemini(_load_jsonl_zst(gemini_v05_dir / "wave5_mixed.jsonl.zst"))
+            gemini_c_train.extend(v05_w5_tr)
+            gemini_c_dev.extend(v05_w5_dv)
+        if (gemini_v05_dir / "wave6_noise_entities.jsonl.zst").exists():
+            w6_raw = _load_jsonl_zst(gemini_v05_dir / "wave6_noise_entities.jsonl.zst")
+            w6_zxx = [r for r in w6_raw if r.get("label") == "zxx_Zxxx"]
+            w6_und = [r for r in w6_raw if r.get("label") == "und_Zyyy"]
+            w6_ent = [r for r in w6_raw if r.get("label") not in ("zxx_Zxxx", "und_Zyyy")]
+            if w6_zxx:
+                tr_z, dv_z = _split_gemini(w6_zxx)
+                gemini_v03_code_train.extend(tr_z)
+                gemini_v03_code_dev.extend(dv_z)
+            if w6_und:
+                tr_u, dv_u = _split_gemini(w6_und)
+                gemini_v05_und_train.extend(tr_u)
+                gemini_v05_und_dev.extend(dv_u)
+            if w6_ent:
+                tr_e, dv_e = _split_gemini(w6_ent)
+                gemini_v05_ent_train.extend(tr_e)
+                gemini_v05_ent_dev.extend(dv_e)
 
     if adj_combined_raw:
         gemini_a_train, gemini_a_dev = _split_gemini(adj_combined_raw)
@@ -733,7 +905,7 @@ def build_corpus(
                     target_total = rom_n_base
                 # Each Gemini rom row contributes ~4 multi-scale views on train; replace rule rows 1:1
                 gem_views_est = gemini_rom_train_counts.get(rom_lbl, 0) * 4
-                rom_n = max(int(target_total * 0.45), target_total - gem_views_est)
+                rom_n = max(int(target_total * 0.15), target_total - gem_views_est)
             else:
                 rom_n = rom_n_base
             src_lbl = ROMANIZE_SOURCE_MAP[rom_lbl]
@@ -874,6 +1046,8 @@ def build_corpus(
         gcod_rows = gemini_v03_code_dev if is_dev else gemini_v03_code_train
         glex_rows = gemini_v04_lex_dev if is_dev else gemini_v04_lex_train
         ggap_rows = gemini_v04_gap_dev if is_dev else gemini_v04_gap_train
+        gund_rows = gemini_v05_und_dev if is_dev else gemini_v05_und_train
+        gent_rows = gemini_v05_ent_dev if is_dev else gemini_v05_ent_train
 
         for r in ga_rows:
             s = r["text"].strip()
@@ -959,6 +1133,19 @@ def build_corpus(
                 else:
                     _maybe_add(s, lbl, "gemini_gap_v04_up", "short_crop")
 
+        for r in gund_rows:
+            s = r["text"].strip()
+            _maybe_add(s, "und_Zyyy", "gemini_und_v05", "und")
+            if not is_dev:
+                _maybe_add(s.lower(), "und_Zyyy", "gemini_und_v05_low", "und")
+
+        for r in gent_rows:
+            s = r["text"].strip()
+            lbl = r["label"]
+            _maybe_add(s, lbl, "gemini_ent_v05", "native")
+            if not is_dev:
+                _maybe_add(s.lower(), lbl, "gemini_ent_v05_low", "native")
+
         rng.shuffle(records)
         return records
 
@@ -1020,6 +1207,9 @@ def build_corpus(
     print(f"  Generated {len(train_records):,} train + {len(dev_records):,} dev in {time.perf_counter()-t_gen:.1f}s; writing Zstd JSONL...", flush=True)
     train_stats = _write_jsonl_zst(out_dir / "train.jsonl.zst", train_records)
     dev_stats = _write_jsonl_zst(out_dir / "dev.jsonl.zst", dev_records)
+    val_select_records, val_cal_records = split_dev_select_cal(dev_records, seed=seed + 17)
+    val_select_stats = _write_jsonl_zst(out_dir / "val_select.jsonl.zst", val_select_records)
+    val_cal_stats = _write_jsonl_zst(out_dir / "val_cal.jsonl.zst", val_cal_records)
 
     label_counts_train = Counter(r["label"] for r in train_records)
     label_counts_dev = Counter(r["label"] for r in dev_records)
@@ -1032,6 +1222,8 @@ def build_corpus(
         "num_classes_present": len(label_counts_train),
         "train": train_stats,
         "dev": dev_stats,
+        "val_select": val_select_stats,
+        "val_cal": val_cal_stats,
         "decontam_dropped_raw": decontam_dropped_raw,
         "decontam_dropped_generated": decontam_dropped_gen,
         "hard_mined_added": hard_mined_added,
@@ -1055,7 +1247,7 @@ def build_corpus(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build source-disjoint decontaminated lect corpus.")
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data" / "scale_v4")
-    parser.add_argument("--preset", choices=["pilot", "scale_v2", "scale_v2b", "scale_v3", "scale_v4", "scale_v5"], default="scale_v4")
+    parser.add_argument("--preset", choices=["pilot", "scale_v2", "scale_v2b", "scale_v3", "scale_v4", "scale_v5", "scale_v6"], default="scale_v6")
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--base-target", type=int, default=None)
     parser.add_argument("--priority-target", type=int, default=None)
@@ -1072,6 +1264,7 @@ def main() -> None:
     parser.add_argument("--gemini-dir", type=Path, default=None)
     parser.add_argument("--gemini-v03-dir", type=Path, default=None)
     parser.add_argument("--gemini-v04-dir", type=Path, default=None)
+    parser.add_argument("--gemini-v05-dir", type=Path, default=None)
     args = parser.parse_args()
 
     if args.preset == "pilot":
@@ -1103,6 +1296,7 @@ def main() -> None:
         gemini_dir=args.gemini_dir,
         gemini_v03_dir=args.gemini_v03_dir,
         gemini_v04_dir=args.gemini_v04_dir,
+        gemini_v05_dir=args.gemini_v05_dir,
     )
 
 

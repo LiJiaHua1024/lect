@@ -8,7 +8,7 @@ use crate::qgemm::{
 };
 use crate::simd::{
     add_bias_layernorm_silu_rows, add_res_bias_layernorm_silu_rows, dot_f32,
-    dw_conv5_silu_quantize_u7_rows, dw_conv5_silu_rows, gemv_f32_bias_scale, has_avx2_fma,
+    dw_conv5_silu_quantize_u7_rows, dw_conv5_silu_rows, gemv_f32_bias_scale, has_fast_qgemm,
     layernorm_f32_inplace, silu_inplace, tri_pool_rows,
 };
 use crate::stage1::f16_to_f32;
@@ -202,7 +202,7 @@ impl Stage2Spans {
         {
             return Err("Invalid stage2 temperature or threshold parameters".to_string());
         }
-        let use_i8 = has_avx2_fma();
+        let use_i8 = has_fast_qgemm();
         let use_i8_stem = use_i8;
         let e_dim = meta.byte_embed_dim;
         let b_ch = meta.branch_channels;

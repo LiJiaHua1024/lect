@@ -25,8 +25,8 @@ def _locate_test_bundle() -> Path | None:
     env_p = os.environ.get("LECT_MODEL_PATH")
     candidates = [
         Path(env_p) if env_p else None,
-        Path(__file__).resolve().parents[1] / "models" / "lect_v04.lect",
-        cache_dir() / "lect_v04.lect",
+        Path(__file__).resolve().parents[1] / "models" / "lect_v05.lect",
+        cache_dir() / "lect_v05.lect",
     ]
     for p in candidates:
         if p is not None and p.is_file():
@@ -95,7 +95,7 @@ def test_alias_resolver() -> None:
         r.resolve_priors({"en": math.nan})
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v05.lect not built")
 def test_public_api_all_domains() -> None:
     det = lect.Detector(BUNDLE_PATH)
     assert det.has_stage2 is True
@@ -127,10 +127,16 @@ def test_public_api_all_domains() -> None:
     r_ru = det.detect("privet kak dela chto delaesh segodnya")
     assert r_ru.label == "rus_Latn" and r_ru.is_romanized
 
-    # v0.2/v0.3/v0.4 short mixed-script dev/chat, Arabizi, homoglyph, & antspeak regression guards
+    # v0.2-v0.5 short mixed-script dev/chat, Arabizi, homoglyph, antspeak, & real-world regression guards
     assert det.detect("看下 log 里的错误").label == "zho_Hans"
     assert det.detect("git pushできないんだけど").label == "jpn_Jpan"
     assert det.detect("3amel eh ya sa7bi").label == "ara_Latn"
+    assert det.detect("sho r2yk bhalktab?").label == "ara_Latn"
+    assert det.detect("fraise (12%), framboise (10%)").label == "fra_Latn"
+    assert det.detect("In den Warenkorb").label == "deu_Latn"
+    assert det.detect("Stairway to Heaven").label == "eng_Latn"
+    assert det.detect("ايه ده؟").label == "ara_Arab"
+    assert det.detect("معرفش.").label == "ara_Arab"
     assert det.detect("th\u0456s \u0456s \u0430 t\u0435st of mixed homoglyphs").label == "eng_Latn"
     assert det.detect("H e l l o  w o r l d  h o w  a r e  y o u").label == "eng_Latn"
     assert det.detect("W e a r e g o i n g t o t h e p a r k t o d a y w i t h o u r f r i e n d s").label == "eng_Latn"
@@ -167,7 +173,7 @@ def test_public_api_all_domains() -> None:
     assert len(lect.supported_labels()) == 122
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v05.lect not built")
 def test_multithreaded_concurrent_detection() -> None:
     det = lect.Detector(BUNDLE_PATH)
     inputs = [
@@ -188,16 +194,16 @@ def test_multithreaded_concurrent_detection() -> None:
 def test_mirror_url_building(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LECT_MIRROR_URLS", raising=False)
     monkeypatch.delenv("HF_ENDPOINT", raising=False)
-    urls = build_mirror_urls("lect_v04.lect")
+    urls = build_mirror_urls("lect_v05.lect")
     assert urls[0].startswith("https://huggingface.co/LiJiaHua1024/lect/resolve/main/")
     assert urls[1].startswith("https://github.com/LiJiaHua1024/lect/releases/download/")
 
     monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com/")
-    urls_cn = build_mirror_urls("lect_v04.lect")
-    assert urls_cn[0] == "https://hf-mirror.com/LiJiaHua1024/lect/resolve/main/lect_v04.lect"
+    urls_cn = build_mirror_urls("lect_v05.lect")
+    assert urls_cn[0] == "https://hf-mirror.com/LiJiaHua1024/lect/resolve/main/lect_v05.lect"
 
     monkeypatch.setenv("LECT_MIRROR_URLS", "https://intranet.corp/models")
-    assert build_mirror_urls("lect_v04.lect") == ["https://intranet.corp/models/lect_v04.lect"]
+    assert build_mirror_urls("lect_v05.lect") == ["https://intranet.corp/models/lect_v05.lect"]
 
 
 def test_downloader_mirror_fallback_and_sha256_verification(
@@ -376,7 +382,7 @@ def test_resolve_model_path_rejects_cwd_hijack_and_tampered_cache(
         lect.resolve_model_path(explicit, expected_sha256="0" * 64)
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v05.lect not built")
 def test_cli_detect_json_info_and_subcommand_disambiguation(capsys: pytest.CaptureFixture[str]) -> None:
     rc = cli_main(["--json", "--model", str(BUNDLE_PATH), "ni zai gan ma ne"])
     assert rc == 0
@@ -393,10 +399,23 @@ def test_cli_detect_json_info_and_subcommand_disambiguation(capsys: pytest.Captu
     rc3 = cli_main(["info", "--model", str(BUNDLE_PATH)])
     assert rc3 == 0
     out3 = capsys.readouterr().out
-    assert "lect-v04" in out3 and "122 classes" in out3
+    assert "lect-v05" in out3 and "122 classes" in out3
+
+    rc4 = cli_main(
+        [
+            "--segments",
+            "--json",
+            "--model",
+            str(BUNDLE_PATH),
+            "Hello world, this is English. Bonjour tout le monde. 今天天气真好。",
+        ]
+    )
+    assert rc4 == 0
+    segs_json = json.loads(capsys.readouterr().out)
+    assert [s["iso639_1"] for s in segs_json] == ["en", "fr", "zh"]
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v05.lect not built")
 def test_native_detection_metadata_parity_and_parallel_batch() -> None:
     from lect._core import NativeEngine
     from lect.types import ISO639_3_TO_1, ROMANIZED_LABELS, SPECIAL_LABELS, split_label
@@ -450,7 +469,7 @@ def test_native_detection_metadata_parity_and_parallel_batch() -> None:
     assert pickle.loads(pickle.dumps(r_obj.top_k[0])) == r_obj.top_k[0]
 
 
-@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v04.lect not built")
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v05.lect not built")
 def test_empty_whitespace_candidates_priors_and_surrogates() -> None:
     assert BUNDLE_PATH is not None
     det = lect.Detector(BUNDLE_PATH)
@@ -497,7 +516,7 @@ def test_empty_whitespace_candidates_priors_and_surrogates() -> None:
     assert [x.label for x in batch_dirty] == ["fra_Latn", "eng_Latn", "zho_Latn"]
 
     # Requesting mode="stage2" on a Stage-1-only bundle raises ValueError
-    fast_path = Path(__file__).resolve().parents[1] / "models" / "lect_v04_fast.lect"
+    fast_path = Path(__file__).resolve().parents[1] / "models" / "lect_v05_fast.lect"
     if fast_path.is_file():
         fast_det = lect.Detector(fast_path)
         with pytest.raises(ValueError, match="Stage-2"):
@@ -580,5 +599,115 @@ def test_downloader_redirect_validation_incomplete_read_and_verify_pin(
 def test_cli_missing_explicit_model_returns_nonzero(tmp_path: Path) -> None:
     rc = cli_main(["info", "--model", str(tmp_path / "nonexistent.lect")])
     assert rc == 1
+
+
+@pytest.mark.skipif(not HAS_BUNDLE, reason="models/lect_v05.lect not built")
+def test_verified_single_handle_long_doc_and_detect_segments(tmp_path: Path) -> None:
+    assert BUNDLE_PATH is not None
+    good_sha = MODEL_SPECS["default"].sha256
+
+    # 1. Single-handle Rust SHA-256 verification (valid succeeds, wrong digest fails)
+    det = lect.Detector(BUNDLE_PATH, expected_sha256=good_sha)
+    assert det.detect("ni zai gan ma ne").label == "zho_Latn"
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        lect.Detector(BUNDLE_PATH, expected_sha256="0" * 64)
+
+    bad_copy = tmp_path / "tampered.lect"
+    raw = bytearray(BUNDLE_PATH.read_bytes())
+    raw[-1] ^= 0x01
+    bad_copy.write_bytes(raw)
+    with pytest.raises(ValueError, match="SHA-256"):
+        lect.Detector(bad_copy, expected_sha256=good_sha)
+
+    # 2. Long-document multi-window sampling keeps calibrated confidence high
+    para = (
+        "The Mediterranean Sea is connected to the Atlantic Ocean and surrounded by the Mediterranean Basin. "
+        "Throughout history, maritime trade routes across coastal cities shaped navigation, architecture, "
+        "and regional cuisine for centuries while scientists continue to study marine currents and climate patterns. "
+    )
+    long_doc = para * 55  # ~16.5 KB English document
+    r_fast = det.detect(long_doc, mode="fast")
+    assert r_fast.label == "eng_Latn" and r_fast.prob > 0.70 and r_fast.is_reliable
+    r_auto = det.detect(long_doc, mode="auto")
+    assert r_auto.label == "eng_Latn" and r_auto.prob > 0.75 and r_auto.is_reliable
+
+    # Even repetitive technical prose stays reliable (v0.4.3 single-pass collapsed to prob=0.08)
+    tech_rep = (
+        "Language identification in production pipelines must handle both short chat messages "
+        "and long technical articles without losing confidence calibration or wasting milliseconds "
+        "normalizing megabytes of text. "
+    ) * 80
+    r_tech = det.detect(tech_rep, mode="auto")
+    assert r_tech.label == "eng_Latn" and r_tech.prob > 0.50 and r_tech.is_reliable
+
+    long_sql = "SELECT user_id, COUNT(*) AS cnt FROM telemetry_events WHERE status = 200 GROUP BY user_id;\n" * 40
+    r_sql = det.detect(long_sql)
+    assert r_sql.is_noise and not r_sql.is_reliable
+
+    # 3. Native multi-language span segmentation (`detect_segments`)
+    assert det.detect_segments("") == []
+    assert det.detect_segments("   \n\t  ") == []
+
+    mono = "This is a straightforward English paragraph. Every single sentence here stays in English."
+    mono_segs = det.detect_segments(mono)
+    assert len(mono_segs) == 1
+    assert mono_segs[0].iso639_1 == "en"
+    assert mono[mono_segs[0].start : mono_segs[0].end] == mono_segs[0].text
+
+    mixed = (
+        "Hello world, this is an English introduction. "
+        "Bonjour tout le monde, comment allez-vous aujourd'hui? "
+        "今天天气真好，我们去公园散步吧。"
+    )
+    segs = det.detect_segments(mixed)
+    assert len(segs) == 3, f"Expected 3 segments, got {segs!r}"
+    assert [s.iso639_1 for s in segs] == ["en", "fr", "zh"]
+    for s in segs:
+        assert mixed[s.start : s.end] == s.text
+        assert isinstance(s, lect.Segment)
+        assert s.is_reliable and not s.is_noise
+
+    # Embedded short brand token inside CJK stays fused as one Chinese segment
+    cjk_embed = "我喜欢Rust语言，写起来非常快，运行效率也很高。"
+    cjk_segs = det.detect_segments(cjk_embed)
+    assert len(cjk_segs) == 1
+    assert cjk_segs[0].label == "zho_Hans"
+
+    # Code-mixed multiline document separates prose, SQL noise, and Cyrillic cleanly
+    code_mixed = (
+        "Please inspect the query below carefully.\n"
+        "SELECT user_id, COUNT(*) FROM events WHERE status = 200;\n"
+        "Привет, как у тебя сегодня дела?"
+    )
+    cm_segs = det.detect_segments(code_mixed)
+    assert len(cm_segs) == 3, f"Expected 3 code-mixed segments, got {cm_segs!r}"
+    assert cm_segs[0].iso639_1 == "en"
+    assert cm_segs[1].is_noise and not cm_segs[1].is_reliable
+    assert cm_segs[2].iso639_1 == "ru"
+    for s in cm_segs:
+        assert code_mixed[s.start : s.end] == s.text
+
+    # Frozen immutability, pickle round-trip, validation, parallel chunking, and module-level helper
+    with pytest.raises(AttributeError):
+        segs[0].label = "deu_Latn"  # type: ignore[misc]
+    assert pickle.loads(pickle.dumps(segs[0])) == segs[0]
+    assert [s.iso639_1 for s in lect.detect_segments(mixed)] == ["en", "fr", "zh"]
+
+    with pytest.raises(ValueError, match="min_segment_chars"):
+        det.detect_segments(mixed, min_segment_chars=0)
+    with pytest.raises(ValueError, match="switch_penalty"):
+        det.detect_segments(mixed, switch_penalty=-0.5)
+    with pytest.raises(ValueError, match="switch_penalty"):
+        det.detect_segments(mixed, switch_penalty=math.nan)
+
+    # Multi-chunk document (>= 16 chunks) exercises Rayon parallel chunk scoring path cleanly
+    long_multi = (mixed + "\n") * 10
+    long_segs = det.detect_segments(long_multi)
+    assert len(long_segs) == 30
+    assert [s.iso639_1 for s in long_segs[:3]] == ["en", "fr", "zh"]
+    for s in long_segs:
+        assert long_multi[s.start : s.end] == s.text
+
 
 

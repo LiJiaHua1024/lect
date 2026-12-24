@@ -7,11 +7,15 @@ so step-level train/val losses stream live to the desktop monitor.
 from __future__ import annotations
 
 import argparse
+import copy
 import itertools
 import json
 import math
 import os
+import queue
+import random
 import signal
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -23,10 +27,63 @@ import torch.nn.functional as F
 from torch import nn
 
 from lect._core import extract_struct_batch_py
-from train.features import BYTE_PAD_ID, DEFAULT_NUM_BUCKETS
+from train.features import BYTE_PAD_ID, DEFAULT_MAX_HASHES, DEFAULT_NUM_BUCKETS, extract_hash_ids
 from train.featurize_cache import ID_TO_KIND
 from train.models import ByteCNNNet, HashLinearNet, HybridNet
 from train.script_guard import LABEL_TO_ID, NUM_CLASSES, V1_LABELS_ORDERED
+
+
+def compute_kd_loss_rows(
+    logits_f: torch.Tensor,
+    t_idx: torch.Tensor,
+    t_log: torch.Tensor,
+    *,
+    kd_temp: float,
+    t_lse_t1: torch.Tensor | None = None,
+    t_lse_tau: torch.Tensor | None = None,
+    cached_tau: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-row KD loss and true teacher top-1 probability.
+
+    When exact full-vocabulary logsumexp is available (`t_lse_tau` at matching `kd_temp`, or
+    `t_lse_t1` at `kd_temp == 1.0`), computes the exact lumped (Top-K + Tail) KL divergence so
+    residual probability mass outside Top-K is preserved instead of renormalized away.
+    """
+    s_logp_all = F.log_softmax(logits_f / kd_temp, dim=1)
+    s_logp_top = s_logp_all.gather(1, t_idx)
+
+    if t_lse_t1 is not None:
+        t_top1_p = torch.exp((t_log[:, 0] - t_lse_t1).clamp(max=0.0))
+    else:
+        t_top1_p = F.softmax(t_log, dim=1)[:, 0]
+
+    lse_for_tau: torch.Tensor | None = None
+    if t_lse_tau is not None and cached_tau is not None and abs(kd_temp - cached_tau) < 1e-4:
+        lse_for_tau = t_lse_tau
+    elif t_lse_t1 is not None and abs(kd_temp - 1.0) < 1e-4:
+        lse_for_tau = t_lse_t1
+
+    if lse_for_tau is not None:
+        t_p_top = torch.exp(((t_log / kd_temp) - lse_for_tau.unsqueeze(1)).clamp(max=0.0))
+        top_sum = t_p_top.sum(dim=1, keepdim=True)
+        t_p_top = torch.where(top_sum > 1.0, t_p_top / top_sum.clamp_min(1.0), t_p_top)
+        t_p_tail = (1.0 - t_p_top.sum(dim=1)).clamp(min=0.0)
+
+        s_p_top_sum = torch.exp(s_logp_top).sum(dim=1).clamp(max=1.0 - 1e-7)
+        s_logp_tail = torch.log((1.0 - s_p_top_sum).clamp_min(1e-7))
+
+        kl_top = (t_p_top * (torch.log(t_p_top.clamp_min(1e-7)) - s_logp_top)).sum(dim=1)
+        kl_tail = torch.where(
+            t_p_tail > 1e-7,
+            t_p_tail * (torch.log(t_p_tail.clamp_min(1e-7)) - s_logp_tail),
+            torch.zeros_like(t_p_tail),
+        )
+        kd_row = (kl_top + kl_tail).clamp_min(0.0) * (kd_temp * kd_temp)
+    else:
+        t_p_t = F.softmax(t_log / kd_temp, dim=1)
+        kd_row = -(t_p_t * (s_logp_top - torch.log(t_p_t.clamp_min(1e-7)))).sum(dim=1) * (kd_temp * kd_temp)
+
+    return kd_row, t_top1_p
 
 
 class MemCachedSplit:
@@ -39,6 +96,8 @@ class MemCachedSplit:
         *,
         need_hash: bool,
         need_bytes: bool,
+        load_bytes_for_crop: bool = False,
+        num_buckets: int = DEFAULT_NUM_BUCKETS,
         mmap: bool = False,
         hash_mask: int | None = None,
         need_kd: bool = False,
@@ -46,6 +105,7 @@ class MemCachedSplit:
         self.split = split
         self.need_hash = need_hash
         self.need_bytes = need_bytes
+        self.num_buckets = num_buckets
         self.hash_mask = hash_mask
         mode = "r" if mmap else None
         self.labels = np.load(cache_dir / f"{split}_labels.npy")
@@ -53,16 +113,40 @@ class MemCachedSplit:
         self.struct = np.load(cache_dir / f"{split}_struct.npy", mmap_mode=mode)
         self.struct_dim = int(self.struct.shape[1])
         self.n = len(self.labels)
+        clen_path = cache_dir / f"{split}_char_lens.npy"
+        self.char_lens: np.ndarray | None = np.load(clen_path) if clen_path.exists() else None
 
-        if need_kd and (cache_dir / "teacher_top8_idx.npy").exists():
-            self.kd_idx = np.load(cache_dir / "teacher_top8_idx.npy", mmap_mode="r")
-            self.kd_logits = np.load(cache_dir / "teacher_top8_logits.npy", mmap_mode="r")
-            self.kd_gold_prob = np.load(cache_dir / "teacher_gold_prob.npy", mmap_mode="r")
-            assert len(self.kd_idx) == self.n, f"KD cache length {len(self.kd_idx)} != train length {self.n}"
-        else:
-            self.kd_idx = None
-            self.kd_logits = None
-            self.kd_gold_prob = None
+        self.kd_idx: np.ndarray | None = None
+        self.kd_logits: np.ndarray | None = None
+        self.kd_gold_prob: np.ndarray | None = None
+        self.kd_lse_t1: np.ndarray | None = None
+        self.kd_lse_tau: np.ndarray | None = None
+        self.kd_cached_tau: float | None = None
+        if need_kd:
+            kd_meta_path = cache_dir / "teacher_kd_meta.json"
+            top_k = 8
+            if kd_meta_path.exists():
+                kd_meta = json.loads(kd_meta_path.read_text(encoding="utf-8"))
+                top_k = int(kd_meta.get("top_k", 16))
+                if "kd_temp" in kd_meta:
+                    self.kd_cached_tau = float(kd_meta["kd_temp"])
+            elif (cache_dir / "teacher_top16_idx.npy").exists():
+                top_k = 16
+            idx_p = cache_dir / f"teacher_top{top_k}_idx.npy"
+            log_p = cache_dir / f"teacher_top{top_k}_logits.npy"
+            gp_p = cache_dir / "teacher_gold_prob.npy"
+            if not idx_p.exists() and (cache_dir / "teacher_top8_idx.npy").exists():
+                idx_p = cache_dir / "teacher_top8_idx.npy"
+                log_p = cache_dir / "teacher_top8_logits.npy"
+            if idx_p.exists() and log_p.exists() and gp_p.exists():
+                self.kd_idx = np.load(idx_p, mmap_mode="r")
+                self.kd_logits = np.load(log_p, mmap_mode="r")
+                self.kd_gold_prob = np.load(gp_p, mmap_mode="r")
+                assert len(self.kd_idx) == self.n, f"KD cache length {len(self.kd_idx)} != train length {self.n}"
+                if (cache_dir / "teacher_lse.npy").exists():
+                    self.kd_lse_t1 = np.load(cache_dir / "teacher_lse.npy", mmap_mode="r")
+                if (cache_dir / "teacher_lse_tau.npy").exists():
+                    self.kd_lse_tau = np.load(cache_dir / "teacher_lse_tau.npy", mmap_mode="r")
 
         if need_hash:
             self.hash_ids = np.load(cache_dir / f"{split}_hash_ids.npy", mmap_mode=mode)
@@ -71,57 +155,98 @@ class MemCachedSplit:
             self.hash_ids = None
             self.hash_offsets = None
 
-        if need_bytes:
-            self.byte_ids = np.load(cache_dir / f"{split}_byte_ids.npy", mmap_mode=mode)
+        if need_bytes or load_bytes_for_crop:
+            b_mode = "r" if (mmap or not need_bytes) else None
+            self.byte_ids = np.load(cache_dir / f"{split}_byte_ids.npy", mmap_mode=b_mode)
             self.byte_lens = np.load(cache_dir / f"{split}_byte_lens.npy")
         else:
             self.byte_ids = None
             self.byte_lens = None
 
+    def get_char_lens(self) -> np.ndarray:
+        """Return per-sample Unicode character lengths matching Rust `engine.rs` routing."""
+        if self.char_lens is not None:
+            return self.char_lens.astype(np.int32)
+        if self.byte_ids is None or self.byte_lens is None:
+            raise ValueError("char_lens unavailable without byte_ids cache")
+        out = np.empty(self.n, dtype=np.int32)
+        chunk = 65536
+        max_cap = int(self.byte_ids.shape[1])
+        pos = np.arange(max_cap, dtype=np.int32)[None, :]
+        for s0 in range(0, self.n, chunk):
+            s1 = min(self.n, s0 + chunk)
+            b = np.asarray(self.byte_ids[s0:s1], dtype=np.uint8)
+            bl = self.byte_lens[s0:s1].astype(np.int32)[:, None]
+            valid = pos < bl
+            leading = (b & 0xC0) != 0x80
+            out[s0:s1] = (valid & leading).sum(axis=1)
+        return out
+
+    def prepare_kd_cpu(
+        self,
+        idx: np.ndarray,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None:
+        """Slice compact uint8/float16 KD arrays on CPU (zero float32 upcast before PCIe transfer)."""
+        if self.kd_idx is None or self.kd_logits is None or self.kd_gold_prob is None:
+            return None
+        t_idx = torch.from_numpy(np.ascontiguousarray(self.kd_idx[idx], dtype=np.uint8))
+        t_log = torch.from_numpy(np.ascontiguousarray(self.kd_logits[idx], dtype=np.float16))
+        t_gp = torch.from_numpy(np.ascontiguousarray(self.kd_gold_prob[idx], dtype=np.float16))
+        k_t = torch.from_numpy(np.ascontiguousarray(self.kinds[idx], dtype=np.uint8))
+        t_lse_t1 = (
+            torch.from_numpy(np.ascontiguousarray(self.kd_lse_t1[idx], dtype=np.float16))
+            if self.kd_lse_t1 is not None
+            else None
+        )
+        t_lse_tau = (
+            torch.from_numpy(np.ascontiguousarray(self.kd_lse_tau[idx], dtype=np.float16))
+            if self.kd_lse_tau is not None
+            else None
+        )
+        return t_idx, t_log, t_gp, k_t, t_lse_t1, t_lse_tau
+
+    @staticmethod
+    def kd_cpu_to_device(
+        kd_cpu: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+        | None,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None:
+        if kd_cpu is None:
+            return None
+        t_idx, t_log, t_gp, k_t, t_lse_t1, t_lse_tau = kd_cpu
+        return (
+            t_idx.to(device, non_blocking=True).long(),
+            t_log.to(device, non_blocking=True).float(),
+            t_gp.to(device, non_blocking=True).float(),
+            k_t.to(device, non_blocking=True),
+            t_lse_t1.to(device, non_blocking=True).float() if t_lse_t1 is not None else None,
+            t_lse_tau.to(device, non_blocking=True).float() if t_lse_tau is not None else None,
+        )
+
     def get_kd_batch(
         self,
         idx: np.ndarray,
         device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        if self.kd_idx is None or self.kd_logits is None or self.kd_gold_prob is None:
-            return None
-        t_idx = torch.from_numpy(np.ascontiguousarray(self.kd_idx[idx], dtype=np.int64)).to(device, non_blocking=True)
-        t_log = torch.from_numpy(np.ascontiguousarray(self.kd_logits[idx], dtype=np.float32)).to(device, non_blocking=True)
-        t_gp = torch.from_numpy(np.ascontiguousarray(self.kd_gold_prob[idx], dtype=np.float32)).to(device, non_blocking=True)
-        k_t = torch.from_numpy(np.ascontiguousarray(self.kinds[idx], dtype=np.uint8)).to(device, non_blocking=True)
-        return t_idx, t_log, t_gp, k_t
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None:
+        return self.kd_cpu_to_device(self.prepare_kd_cpu(idx), device)
 
-    def get_batch(
+    def prepare_batch_cpu(
         self,
         idx: np.ndarray,
-        device: torch.device,
         *,
         pad_mult: int = 1,
         dyn_crop_prob: float = 0.0,
         crop_rng: np.random.Generator | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, int, torch.Tensor, torch.Tensor]:
+        """Prepare compact CPU batch tensors (runs in background prefetch thread, zero GPU sync)."""
         bsz = len(idx)
-        y = torch.from_numpy(self.labels[idx].astype(np.int64)).to(device, non_blocking=True)
+        y_cpu = torch.from_numpy(np.ascontiguousarray(self.labels[idx], dtype=np.int64))
         st_np = np.array(self.struct[idx], dtype=np.float32, copy=True)
 
-        if self.need_hash:
-            assert self.hash_ids is not None and self.hash_offsets is not None
-            starts = self.hash_offsets[idx]
-            ends = self.hash_offsets[idx + 1]
-            lens = ends - starts
-            total_h = int(lens.sum())
-            local_offsets = np.empty(bsz, dtype=np.int64)
-            local_offsets[0] = 0
-            if bsz > 1:
-                np.cumsum(lens[:-1], out=local_offsets[1:])
-            flat_pos = np.repeat(starts - local_offsets, lens) + np.arange(total_h, dtype=np.int64)
-            h_ids = torch.from_numpy(np.asarray(self.hash_ids[flat_pos], dtype=np.int64)).to(device, non_blocking=True)
-            if self.hash_mask is not None:
-                h_ids = h_ids & self.hash_mask
-            h_off = torch.from_numpy(local_offsets).to(device, non_blocking=True)
-        else:
-            h_ids = torch.empty(0, dtype=torch.long, device=device)
-            h_off = torch.empty(0, dtype=torch.long, device=device)
+        cropped_hash_map: dict[int, list[int]] = {}
+        b_u8_np: np.ndarray | None = None
+        blens: np.ndarray | None = None
+        max_l = 0
 
         if self.need_bytes:
             assert self.byte_ids is not None and self.byte_lens is not None
@@ -134,96 +259,175 @@ class MemCachedSplit:
                 max_l = min(max_cap, raw_max)
             b_u8_np = np.ascontiguousarray(self.byte_ids[idx, :max_l])
 
-            # Online dynamic 1-4 word-boundary cropping on clean native (>28B) & long romanized (>36B)
-            # with exact Rust 50-dim struct feature recomputation.
-            if dyn_crop_prob > 0.0 and crop_rng is not None:
-                k_batch = self.kinds[idx]
-                elig_nat = np.flatnonzero((k_batch == 0) & (blens > 28))
-                elig_rom = np.flatnonzero((k_batch == 4) & (blens > 36))
-                chosen_parts: list[np.ndarray] = []
-                if len(elig_nat) > 0:
-                    chosen_parts.append(elig_nat[crop_rng.random(len(elig_nat)) < dyn_crop_prob])
-                if len(elig_rom) > 0:
-                    chosen_parts.append(elig_rom[crop_rng.random(len(elig_rom)) < (dyn_crop_prob * 0.5)])
-                chosen = np.concatenate(chosen_parts) if chosen_parts else np.empty(0, dtype=np.int64)
-                if len(chosen) > 0:
+        # Online dynamic 1-4 word-boundary cropping on non-truncated clean native (>28B) &
+        # long romanized (>36B) rows, shared across BOTH Stage-1 (hash_linear) and Stage-2 (byte_cnn).
+        if dyn_crop_prob > 0.0 and crop_rng is not None and self.byte_ids is not None and self.byte_lens is not None:
+            max_cap = int(self.byte_ids.shape[1])
+            cur_blens = blens if blens is not None else self.byte_lens[idx].astype(np.int32)
+            k_batch = self.kinds[idx]
+            # Exclude rows truncated at max_cap so dynamic crop never spans an artificial head+tail splice
+            elig_nat = np.flatnonzero((k_batch == 0) & (cur_blens > 28) & (cur_blens < max_cap))
+            elig_rom = np.flatnonzero((k_batch == 4) & (cur_blens > 36) & (cur_blens < max_cap))
+            chosen_parts: list[np.ndarray] = []
+            if len(elig_nat) > 0:
+                chosen_parts.append(elig_nat[crop_rng.random(len(elig_nat)) < dyn_crop_prob])
+            if len(elig_rom) > 0:
+                chosen_parts.append(elig_rom[crop_rng.random(len(elig_rom)) < (dyn_crop_prob * 0.5)])
+            chosen = np.concatenate(chosen_parts) if chosen_parts else np.empty(0, dtype=np.int64)
+            if len(chosen) > 0:
+                if b_u8_np is not None:
                     b_u8_np = b_u8_np.copy()
-                    cropped_texts: list[str] = []
-                    cropped_pos: list[int] = []
-                    for k in chosen.tolist():
-                        raw_s = bytes(b_u8_np[k, : int(blens[k])]).decode("utf-8", errors="ignore").strip()
-                        if not raw_s:
+                cropped_texts: list[str] = []
+                cropped_pos: list[int] = []
+                for k in chosen.tolist():
+                    bl_k = int(cur_blens[k])
+                    raw_bytes = bytes(b_u8_np[k, :bl_k]) if b_u8_np is not None else bytes(self.byte_ids[idx[k], :bl_k])
+                    raw_s = raw_bytes.decode("utf-8", errors="ignore").strip()
+                    if not raw_s:
+                        continue
+                    if " " in raw_s:
+                        words = raw_s.split()
+                        if len(words) < 2:
                             continue
-                        if " " in raw_s:
-                            words = raw_s.split()
-                            if len(words) < 2:
+                        r = float(crop_rng.random())
+                        w_cnt = 1 if r < 0.45 else (2 if r < 0.75 else (3 if r < 0.90 else 4))
+                        w_cnt = min(w_cnt, len(words))
+                        s0 = int(crop_rng.integers(0, len(words) - w_cnt + 1))
+                        sub = " ".join(words[s0 : s0 + w_cnt])
+                    else:
+                        if len(raw_s) < 4:
+                            continue
+                        c_len = int(crop_rng.integers(2, min(14, len(raw_s))))
+                        s0 = int(crop_rng.integers(0, len(raw_s) - c_len + 1))
+                        sub = raw_s[s0 : s0 + c_len]
+                    sub_cap = max_l if b_u8_np is not None else max_cap
+                    sub_b = sub.encode("utf-8", errors="ignore")[:sub_cap]
+                    if (
+                        len(sub_b) >= 2
+                        and "://" not in sub
+                        and not any(ch in sub for ch in ("@", "_", "/", "\\", "{", "}", "[", "]", "=", "<", ">"))
+                    ):
+                        letter_cnt = 0
+                        lm_cnt = 0
+                        digit_cnt = 0
+                        non_ws = 0
+                        for ch in sub:
+                            if ch.isspace():
                                 continue
-                            r = float(crop_rng.random())
-                            w_cnt = 1 if r < 0.45 else (2 if r < 0.75 else (3 if r < 0.90 else 4))
-                            w_cnt = min(w_cnt, len(words))
-                            s0 = int(crop_rng.integers(0, len(words) - w_cnt + 1))
-                            sub = " ".join(words[s0 : s0 + w_cnt])
-                        else:
-                            if len(raw_s) < 4:
-                                continue
-                            c_len = int(crop_rng.integers(2, min(14, len(raw_s))))
-                            s0 = int(crop_rng.integers(0, len(raw_s) - c_len + 1))
-                            sub = raw_s[s0 : s0 + c_len]
-                        sub_b = sub.encode("utf-8", errors="ignore")[:max_l]
-                        # Guard against cropping bare numbers/dates/plates/URLs/code tokens (e.g. "25.10",
-                        # "2024", "V 266000", "foo_bar") out of clean prose and mislabeling them as non-noise.
-                        # Count Unicode Letter ('L') + Combining Mark ('M') so Indic/SEA vowel signs stay intact.
+                            non_ws += 1
+                            cat0 = unicodedata.category(ch)[0]
+                            if cat0 == "L":
+                                letter_cnt += 1
+                                lm_cnt += 1
+                            elif cat0 == "M":
+                                lm_cnt += 1
+                            elif cat0 == "N":
+                                digit_cnt += 1
+                        max_dig = 0.25 if int(k_batch[k]) == 4 else 0.20
                         if (
-                            len(sub_b) >= 2
-                            and "://" not in sub
-                            and not any(ch in sub for ch in ("@", "_", "/", "\\", "{", "}", "[", "]", "=", "<", ">"))
+                            letter_cnt >= 2
+                            and non_ws > 0
+                            and (lm_cnt / non_ws) >= 0.65
+                            and (digit_cnt / non_ws) <= max_dig
                         ):
-                            letter_cnt = 0
-                            lm_cnt = 0
-                            digit_cnt = 0
-                            non_ws = 0
-                            for ch in sub:
-                                if ch.isspace():
-                                    continue
-                                non_ws += 1
-                                cat0 = unicodedata.category(ch)[0]
-                                if cat0 == "L":
-                                    letter_cnt += 1
-                                    lm_cnt += 1
-                                elif cat0 == "M":
-                                    lm_cnt += 1
-                                elif cat0 == "N":
-                                    digit_cnt += 1
-                            max_dig = 0.25 if int(k_batch[k]) == 4 else 0.20
-                            if (
-                                letter_cnt >= 2
-                                and non_ws > 0
-                                and (lm_cnt / non_ws) >= 0.65
-                                and (digit_cnt / non_ws) <= max_dig
-                            ):
+                            if b_u8_np is not None and blens is not None:
                                 b_u8_np[k, : len(sub_b)] = np.frombuffer(sub_b, dtype=np.uint8)
                                 blens[k] = len(sub_b)
-                                cropped_texts.append(sub)
-                                cropped_pos.append(k)
-                    if cropped_texts:
-                        new_st = np.asarray(extract_struct_batch_py(cropped_texts), dtype=np.float32)
-                        st_np[cropped_pos, : self.struct_dim] = new_st[:, : self.struct_dim]
+                            cropped_texts.append(sub)
+                            cropped_pos.append(k)
+                if cropped_texts:
+                    new_st = np.asarray(extract_struct_batch_py(cropped_texts), dtype=np.float32)
+                    st_np[cropped_pos, : self.struct_dim] = new_st[:, : self.struct_dim]
+                    if self.need_hash:
+                        for pos_k, sub_txt in zip(cropped_pos, cropped_texts, strict=True):
+                            cropped_hash_map[pos_k] = extract_hash_ids(
+                                sub_txt, num_buckets=self.num_buckets, max_features=DEFAULT_MAX_HASHES
+                            )
 
+        h_ids_cpu: torch.Tensor | None = None
+        h_off_cpu: torch.Tensor | None = None
+        if self.need_hash:
+            assert self.hash_ids is not None and self.hash_offsets is not None
+            starts = self.hash_offsets[idx]
+            ends = self.hash_offsets[idx + 1]
+            if not cropped_hash_map:
+                lens = ends - starts
+                total_h = int(lens.sum())
+                local_offsets = np.empty(bsz, dtype=np.int64)
+                local_offsets[0] = 0
+                if bsz > 1:
+                    np.cumsum(lens[:-1], out=local_offsets[1:])
+                flat_pos = np.repeat(starts - local_offsets, lens) + np.arange(total_h, dtype=np.int64)
+                # Keep int32 across PCIe (2x less bandwidth; EmbeddingBag accepts int32 directly!)
+                h_ids_cpu = torch.from_numpy(np.ascontiguousarray(self.hash_ids[flat_pos], dtype=np.int32))
+            else:
+                chunks_h: list[np.ndarray] = []
+                local_offsets = np.empty(bsz, dtype=np.int64)
+                cursor = 0
+                for bi in range(bsz):
+                    local_offsets[bi] = cursor
+                    repl = cropped_hash_map.get(bi)
+                    if repl is not None:
+                        arr_h = np.asarray(repl, dtype=np.int32)
+                    else:
+                        arr_h = np.asarray(self.hash_ids[starts[bi] : ends[bi]], dtype=np.int32)
+                    chunks_h.append(arr_h)
+                    cursor += len(arr_h)
+                h_ids_cpu = torch.from_numpy(
+                    np.concatenate(chunks_h) if chunks_h else np.empty(0, dtype=np.int32)
+                )
+            h_off_cpu = torch.from_numpy(local_offsets)
+
+        b_u8_cpu = torch.from_numpy(b_u8_np) if b_u8_np is not None else None
+        blens_cpu = torch.from_numpy(blens) if blens is not None else None
+        st_cpu = torch.from_numpy(st_np)
+        return h_ids_cpu, h_off_cpu, b_u8_cpu, blens_cpu, max_l, st_cpu, y_cpu
+
+    def batch_cpu_to_device(
+        self,
+        pack: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, int, torch.Tensor, torch.Tensor],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        h_ids_cpu, h_off_cpu, b_u8_cpu, blens_cpu, max_l, st_cpu, y_cpu = pack
+        y = y_cpu.to(device, non_blocking=True)
+        st = st_cpu.to(device, non_blocking=True)
+        if h_ids_cpu is not None and h_off_cpu is not None:
+            h_ids = h_ids_cpu.to(device, non_blocking=True).long()
+            if self.hash_mask is not None:
+                h_ids = h_ids & self.hash_mask
+            h_off = h_off_cpu.to(device, non_blocking=True)
+        else:
+            h_ids = torch.empty(0, dtype=torch.long, device=device)
+            h_off = torch.empty(0, dtype=torch.long, device=device)
+
+        if b_u8_cpu is not None and blens_cpu is not None:
             if device.type == "cuda":
-                b_u8 = torch.from_numpy(b_u8_np).to(device, non_blocking=True)
-                bl_t = torch.from_numpy(blens).to(device, non_blocking=True)
+                b_u8 = b_u8_cpu.to(device, non_blocking=True)
+                bl_t = blens_cpu.to(device, non_blocking=True)
                 pos = torch.arange(max_l, device=device, dtype=torch.int32).unsqueeze(0)
                 b_ids = torch.where(pos >= bl_t.unsqueeze(1), BYTE_PAD_ID, b_u8.to(torch.long))
             else:
-                raw_b = b_u8_np.astype(np.int64)
+                raw_b = b_u8_cpu.numpy().astype(np.int64)
                 pos_np = np.arange(max_l, dtype=np.int32)[None, :]
-                raw_b[pos_np >= blens[:, None]] = BYTE_PAD_ID
+                raw_b[pos_np >= blens_cpu.numpy()[:, None]] = BYTE_PAD_ID
                 b_ids = torch.from_numpy(raw_b)
         else:
             b_ids = torch.empty(0, dtype=torch.long, device=device)
-
-        st = torch.from_numpy(st_np).to(device, non_blocking=True)
         return h_ids, h_off, b_ids, st, y
+
+    def get_batch(
+        self,
+        idx: np.ndarray,
+        device: torch.device,
+        *,
+        pad_mult: int = 1,
+        dyn_crop_prob: float = 0.0,
+        crop_rng: np.random.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        pack = self.prepare_batch_cpu(
+            idx, pad_mult=pad_mult, dyn_crop_prob=dyn_crop_prob, crop_rng=crop_rng
+        )
+        return self.batch_cpu_to_device(pack, device)
 
 
 def _atomic_torch_save(obj: dict[str, Any], path: Path) -> None:
@@ -428,13 +632,14 @@ def export_hashlinear_int8(model: HashLinearNet, out_path: Path, rel_thresh: flo
 
 
 def train_experiment(args: argparse.Namespace) -> None:
+    random.seed(args.seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     if device.type == "cuda":
-        # Keep cuDNN deterministic/low-workspace and enforce a hard 72% VRAM ceiling on Windows WDDM
-        # so PyTorch's caching allocator can NEVER spill into slow PCIe Shared GPU Memory.
-        torch.backends.cudnn.benchmark = False
+        # Enable cuDNN autotuning for ByteCNN (12 discrete pad_mult=16 lengths -> fast TensorCore conv1d)
+        # and enforce a hard 72% VRAM ceiling on Windows WDDM so PyTorch never spills to shared RAM.
+        torch.backends.cudnn.benchmark = args.arch == "byte_cnn"
         torch.set_float32_matmul_precision("high")
         if hasattr(torch.cuda, "set_per_process_memory_fraction"):
             torch.cuda.set_per_process_memory_fraction(0.72)
@@ -442,27 +647,49 @@ def train_experiment(args: argparse.Namespace) -> None:
     cache_dir = args.data_dir / "cache"
     need_hash = args.arch in ("hash_linear", "hybrid")
     need_bytes = args.arch in ("byte_cnn", "hybrid")
+    if need_hash and (args.num_buckets <= 0 or (args.num_buckets & (args.num_buckets - 1)) != 0):
+        raise ValueError(f"--num-buckets must be a positive power of two, got {args.num_buckets}")
 
     print(
         f"[{args.name}] Loading cache from {cache_dir} (arch={args.arch}, device={device}, mmap={args.mmap})...",
         flush=True,
     )
-    hash_mask = (
-        args.num_buckets - 1
-        if need_hash and args.num_buckets > 0 and (args.num_buckets & (args.num_buckets - 1)) == 0
-        else None
-    )
+    hash_mask = args.num_buckets - 1 if need_hash else None
     train_ds = MemCachedSplit(
         cache_dir,
         "train",
         need_hash=need_hash,
         need_bytes=need_bytes,
+        load_bytes_for_crop=(need_hash and not need_bytes and args.dyn_crop_prob > 0.0),
+        num_buckets=args.num_buckets,
         mmap=args.mmap,
         hash_mask=hash_mask,
         need_kd=(args.kd_alpha > 0.0),
     )
+    has_split_val = (cache_dir / "val_select_labels.npy").exists() and (cache_dir / "val_cal_labels.npy").exists()
+    sel_split = "val_select" if has_split_val else "dev"
+    cal_split = "val_cal" if has_split_val else "dev"
     dev_ds = MemCachedSplit(
-        cache_dir, "dev", need_hash=need_hash, need_bytes=need_bytes, mmap=False, hash_mask=hash_mask
+        cache_dir,
+        sel_split,
+        need_hash=need_hash,
+        need_bytes=need_bytes,
+        num_buckets=args.num_buckets,
+        mmap=False,
+        hash_mask=hash_mask,
+    )
+    cal_ds = (
+        MemCachedSplit(
+            cache_dir,
+            cal_split,
+            need_hash=need_hash,
+            need_bytes=need_bytes,
+            num_buckets=args.num_buckets,
+            mmap=False,
+            hash_mask=hash_mask,
+        )
+        if cal_split != sel_split
+        else dev_ds
     )
     struct_dim = train_ds.struct_dim
     if args.max_train_samples > 0 and args.max_train_samples < train_ds.n:
@@ -571,6 +798,7 @@ def train_experiment(args: argparse.Namespace) -> None:
     start_epoch = 1
     start_batch_idx = 0
     prior_elapsed = 0.0
+    resumed_crop_bg_state: dict[str, Any] | None = None
 
     if args.resume and resume_path.exists():
         ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
@@ -599,6 +827,18 @@ def train_experiment(args: argparse.Namespace) -> None:
         start_batch_idx = int(ckpt["next_batch_idx"])
         best_score = float(ckpt["best_score"])
         prior_elapsed = float(ckpt.get("elapsed_sec", 0.0))
+        rng_state = ckpt.get("rng_state")
+        if isinstance(rng_state, dict):
+            if rng_state.get("python") is not None:
+                random.setstate(rng_state["python"])
+            if rng_state.get("numpy") is not None:
+                np.random.set_state(rng_state["numpy"])
+            if rng_state.get("torch") is not None:
+                torch.set_rng_state(rng_state["torch"])
+            if device.type == "cuda" and rng_state.get("cuda") is not None:
+                torch.cuda.set_rng_state_all(rng_state["cuda"])
+            if rng_state.get("crop_bg") is not None:
+                resumed_crop_bg_state = rng_state["crop_bg"]
         if best_path.exists():
             best_state = torch.load(best_path, map_location="cpu", weights_only=False)["state_dict"]
         print(
@@ -623,9 +863,21 @@ def train_experiment(args: argparse.Namespace) -> None:
     t_start = time.perf_counter()
     last_save_t = t_start
 
-    def _save_resume(next_epoch: int, next_batch_idx: int, *, finished: bool = False) -> None:
+    def _save_resume(
+        next_epoch: int,
+        next_batch_idx: int,
+        *,
+        finished: bool = False,
+        crop_rng_obj: np.random.Generator | None = None,
+        crop_bg_state: dict[str, Any] | None = None,
+    ) -> None:
         nonlocal last_save_t
         elapsed_total = prior_elapsed + (time.perf_counter() - t_start)
+        saved_crop_bg = (
+            crop_bg_state
+            if crop_bg_state is not None
+            else (crop_rng_obj.bit_generator.state if crop_rng_obj is not None else None)
+        )
         payload_r = {
             "name": args.name,
             "config": model.config_dict(),  # type: ignore[operator]
@@ -643,6 +895,13 @@ def train_experiment(args: argparse.Namespace) -> None:
             "best_score": best_score,
             "elapsed_sec": round(elapsed_total, 2),
             "finished": finished,
+            "rng_state": {
+                "python": random.getstate(),
+                "numpy": np.random.get_state(),
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all() if device.type == "cuda" else None,
+                "crop_bg": saved_crop_bg,
+            },
         }
         _atomic_torch_save(payload_r, resume_path)
         last_save_t = time.perf_counter()
@@ -653,6 +912,27 @@ def train_experiment(args: argparse.Namespace) -> None:
         )
 
     pos_weight_t = torch.tensor(2.0, device=device)
+
+    # Pre-bind fused multi-tensor EMA handles (mathematically identical to per-tensor loop, ~20x fewer launches)
+    ema_fp_keys: list[str] = []
+    ema_nonfp_keys: list[str] = []
+    ema_fp_dsts: list[torch.Tensor] = []
+    ema_fp_srcs: list[torch.Tensor] = []
+    if ema_state is not None:
+        sd_live = model.state_dict()
+        for k, v in sd_live.items():
+            if v.is_floating_point():
+                ema_fp_keys.append(k)
+                ema_fp_dsts.append(ema_state[k])
+                ema_fp_srcs.append(v.detach())
+            else:
+                ema_nonfp_keys.append(k)
+    use_foreach_ema = (
+        ema_state is not None
+        and device.type == "cuda"
+        and bool(ema_fp_dsts)
+        and all(t.dtype == torch.float32 for t in ema_fp_srcs)
+    )
 
     try:
         for epoch in range(start_epoch, args.epochs + 1):
@@ -666,125 +946,200 @@ def train_experiment(args: argparse.Namespace) -> None:
                 bucket_by_length=bucket_by_length,
             )
             crop_rng = np.random.default_rng(args.seed + epoch * 999_983)
+            if epoch == start_epoch and start_batch_idx > 0 and resumed_crop_bg_state is not None:
+                crop_rng.bit_generator.state = resumed_crop_bg_state
+                resumed_crop_bg_state = None
             t_ep = time.perf_counter()
-            running_loss = 0.0
+            running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
             running_steps = 0
             ep_start_idx = start_batch_idx if epoch == start_epoch else 0
 
-            for b_idx in range(ep_start_idx, len(batches)):
-                idx = batches[b_idx]
-                h_ids, h_off, b_ids, st, y = train_ds.get_batch(
-                    idx,
-                    device,
-                    pad_mult=pad_mult,
-                    dyn_crop_prob=args.dyn_crop_prob,
-                    crop_rng=crop_rng,
-                )
-                kd_pack = train_ds.get_kd_batch(idx, device) if args.kd_alpha > 0.0 else None
+            # Deterministic 1-thread background CPU prefetcher: overlaps mmap + DynCrop + Rust struct
+            # extraction + KD slicing 100% with GPU compute while preserving exact sequential crop_rng!
+            prefetch_q: queue.Queue[Any] = queue.Queue(maxsize=3)
+            prefetch_stop = threading.Event()
 
-                optimizer.zero_grad(set_to_none=True)
-                # Byte-budget adaptive micro-batching: caps single-step (micro_bsz * seq_len) <= 49,152 bytes
-                # so peak activation VRAM stays < 3.5 GB across ALL lengths L=16..192 while staying
-                # mathematically identical (LayerNorm-only) to full `batch_size`.
-                bsz_cur = len(idx)
-                micro_bsz = bsz_cur
-                if device.type == "cuda" and need_bytes and not need_hash and args.max_long_micro_bsz > 0:
-                    seq_l = max(1, int(b_ids.size(1)))
-                    byte_budget = args.max_long_micro_bsz * 112  # default 448 * 112 ~= 50,176 byte-tokens
-                    dyn_mb = max(64, (byte_budget // seq_l // 32) * 32)
-                    if bsz_cur > dyn_mb:
-                        # Split evenly across minimal number of chunks for uniform cuDNN shapes
-                        n_chunks = math.ceil(bsz_cur / dyn_mb)
-                        micro_bsz = math.ceil(bsz_cur / n_chunks)
+            def _prefetch_worker(
+                _batches: list[np.ndarray] = batches,
+                _ep_start: int = ep_start_idx,
+                _crop_rng: np.random.Generator = crop_rng,
+                _q: queue.Queue[Any] = prefetch_q,
+                _stop: threading.Event = prefetch_stop,
+            ) -> None:
+                try:
+                    for bi in range(_ep_start, len(_batches)):
+                        if _stop.is_set():
+                            break
+                        b_indices = _batches[bi]
+                        cpu_pack = train_ds.prepare_batch_cpu(
+                            b_indices,
+                            pad_mult=pad_mult,
+                            dyn_crop_prob=args.dyn_crop_prob,
+                            crop_rng=_crop_rng,
+                        )
+                        kd_cpu = train_ds.prepare_kd_cpu(b_indices) if args.kd_alpha > 0.0 else None
+                        rng_snap = (
+                            copy.deepcopy(_crop_rng.bit_generator.state)
+                            if args.dyn_crop_prob > 0.0
+                            else None
+                        )
+                        while not _stop.is_set():
+                            try:
+                                _q.put((bi, len(b_indices), cpu_pack, kd_cpu, rng_snap), timeout=0.5)
+                                break
+                            except queue.Full:
+                                continue
+                except Exception as exc:  # noqa: BLE001
+                    _q.put(("ERR", exc))
+                finally:
+                    while True:
+                        try:
+                            _q.put(None, timeout=0.5)
+                            break
+                        except queue.Full:
+                            if _stop.is_set():
+                                break
 
-                step_loss_val = 0.0
-                kd_temp = float(args.kd_temp)
-                kd_alpha = float(args.kd_alpha)
-                dirty_gp_th = float(args.dirty_gp_thresh)
-                for mb0 in range(0, bsz_cur, micro_bsz):
-                    mb1 = min(bsz_cur, mb0 + micro_bsz)
-                    scale = (mb1 - mb0) / bsz_cur
-                    mb_b = b_ids[mb0:mb1] if need_bytes else b_ids
-                    mb_st = st[mb0:mb1]
-                    mb_y = y[mb0:mb1]
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                        if has_aux:
-                            logits, n_logit = model.forward_with_aux(h_ids, h_off, mb_b, mb_st)  # type: ignore[operator]
-                        else:
-                            logits = model(h_ids, h_off, mb_b, mb_st)
-                            n_logit = None
+            pf_thread = threading.Thread(target=_prefetch_worker, daemon=True)
+            pf_thread.start()
 
-                        logits_f = logits.float()
-                        if kd_pack is not None:
-                            t_idx_all, t_log_all, t_gp_all, k_all = kd_pack
-                            t_idx = t_idx_all[mb0:mb1]
-                            t_log = t_log_all[mb0:mb1]
-                            t_gp = t_gp_all[mb0:mb1]
-                            mb_k = k_all[mb0:mb1]
+            try:
+                while True:
+                    item = prefetch_q.get()
+                    if item is None:
+                        break
+                    if isinstance(item, tuple) and len(item) == 2 and item[0] == "ERR":
+                        raise item[1]
+                    b_idx, bsz_cur, cpu_pack, kd_cpu, rng_snap = item
 
-                            ce_row = F.cross_entropy(
-                                logits_f, mb_y, label_smoothing=args.label_smoothing, reduction="none"
-                            )
-                            s_logp_t = F.log_softmax(logits_f / kd_temp, dim=1).gather(1, t_idx)
-                            t_p_t = F.softmax(t_log / kd_temp, dim=1)
-                            kd_row = -(t_p_t * (s_logp_t - torch.log(t_p_t.clamp_min(1e-7)))).sum(dim=1) * (
-                                kd_temp * kd_temp
-                            )
-                            # Auto-denoise raw native crawl rows where 278M teacher strongly disagrees
-                            t_top1_p = F.softmax(t_log, dim=1)[:, 0]
-                            is_dirty = (mb_k == 0) & (t_gp < dirty_gp_th) & (t_top1_p > 0.85)
-                            w_kd = torch.where(is_dirty, torch.ones_like(ce_row), torch.full_like(ce_row, kd_alpha))
-                            mb_loss = ((1.0 - w_kd) * ce_row + w_kd * kd_row).mean()
-                        else:
-                            mb_loss = F.cross_entropy(logits_f, mb_y, label_smoothing=args.label_smoothing)
+                    h_ids, h_off, b_ids, st, y = train_ds.batch_cpu_to_device(cpu_pack, device)
+                    kd_pack = train_ds.kd_cpu_to_device(kd_cpu, device)
 
-                        if has_aux and n_logit is not None:
-                            y_noise = ((mb_y == zxx_id) | (mb_y == und_id)).float()
-                            bce = F.binary_cross_entropy_with_logits(
-                                n_logit.float(), y_noise, pos_weight=pos_weight_t
-                            )
-                            mb_loss = mb_loss + args.noise_loss_weight * bce
-                    (mb_loss * scale).backward()
-                    step_loss_val += float(mb_loss.item()) * scale
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-                optimizer.step()
-                scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    # Byte-budget adaptive micro-batching: mathematically identical (LayerNorm-only) to
+                    # full `batch_size`, keeping VRAM safely below 72% cap without excessive chunk splitting.
+                    micro_bsz = bsz_cur
+                    if device.type == "cuda" and need_bytes and not need_hash and args.max_long_micro_bsz > 0:
+                        seq_l = max(1, int(b_ids.size(1)))
+                        byte_budget = args.max_long_micro_bsz * 112
+                        dyn_mb = max(64, (byte_budget // seq_l // 32) * 32)
+                        if bsz_cur > dyn_mb:
+                            n_chunks = math.ceil(bsz_cur / dyn_mb)
+                            micro_bsz = math.ceil(bsz_cur / n_chunks)
 
-                if ema_state is not None:
-                    with torch.no_grad():
-                        d_eff = min(ema_decay, (1.0 + global_step) / (10.0 + global_step))
-                        for k, v in model.state_dict().items():
-                            if v.is_floating_point():
-                                ema_state[k].mul_(d_eff).add_(v.detach().float(), alpha=1.0 - d_eff)
+                    step_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+                    kd_temp = float(args.kd_temp)
+                    kd_alpha = float(args.kd_alpha)
+                    dirty_gp_th = float(args.dirty_gp_thresh)
+                    for mb0 in range(0, bsz_cur, micro_bsz):
+                        mb1 = min(bsz_cur, mb0 + micro_bsz)
+                        scale = (mb1 - mb0) / bsz_cur
+                        mb_b = b_ids[mb0:mb1] if need_bytes else b_ids
+                        mb_st = st[mb0:mb1]
+                        mb_y = y[mb0:mb1]
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                            if has_aux:
+                                logits, n_logit = model.forward_with_aux(h_ids, h_off, mb_b, mb_st)  # type: ignore[operator]
                             else:
-                                ema_state[k].copy_(v)
+                                logits = model(h_ids, h_off, mb_b, mb_st)
+                                n_logit = None
 
-                global_step += 1
-                running_loss += step_loss_val
-                running_steps += 1
+                            logits_f = logits.float()
+                            if kd_pack is not None:
+                                t_idx_all, t_log_all, t_gp_all, k_all, t_lse1_all, t_lset_all = kd_pack
+                                t_idx = t_idx_all[mb0:mb1]
+                                t_log = t_log_all[mb0:mb1]
+                                t_gp = t_gp_all[mb0:mb1]
+                                mb_k = k_all[mb0:mb1]
+                                t_lse1 = t_lse1_all[mb0:mb1] if t_lse1_all is not None else None
+                                t_lset = t_lset_all[mb0:mb1] if t_lset_all is not None else None
 
-                if device.type == "cuda" and (global_step & 15) == 0 and torch.cuda.memory_reserved() > 6_200_000_000:
-                    torch.cuda.empty_cache()
+                                ce_row = F.cross_entropy(
+                                    logits_f, mb_y, label_smoothing=args.label_smoothing, reduction="none"
+                                )
+                                kd_row, t_top1_p = compute_kd_loss_rows(
+                                    logits_f,
+                                    t_idx,
+                                    t_log,
+                                    kd_temp=kd_temp,
+                                    t_lse_t1=t_lse1,
+                                    t_lse_tau=t_lset,
+                                    cached_tau=train_ds.kd_cached_tau,
+                                )
+                                # Auto-denoise raw native crawl rows where teacher strongly disagrees
+                                is_dirty = (mb_k == 0) & (t_gp < dirty_gp_th) & (t_top1_p > 0.85)
+                                w_kd = torch.where(
+                                    is_dirty, torch.ones_like(ce_row), torch.full_like(ce_row, kd_alpha)
+                                )
+                                mb_loss = ((1.0 - w_kd) * ce_row + w_kd * kd_row).mean()
+                            else:
+                                mb_loss = F.cross_entropy(logits_f, mb_y, label_smoothing=args.label_smoothing)
 
-                if global_step % args.log_every == 0 or global_step == 1:
-                    avg_l = running_loss / running_steps
-                    lr_cur = optimizer.param_groups[-1]["lr"]
-                    elapsed_total = prior_elapsed + (time.perf_counter() - t_start)
-                    print(
-                        f"epoch={epoch}/{args.epochs} step={global_step}/{total_steps} "
-                        f"loss={avg_l:.4f} lr={lr_cur:.6f} elapsed={elapsed_total:.1f}s",
-                        flush=True,
-                    )
-                    running_loss = 0.0
-                    running_steps = 0
+                            if has_aux and n_logit is not None:
+                                y_noise = ((mb_y == zxx_id) | (mb_y == und_id)).float()
+                                bce = F.binary_cross_entropy_with_logits(
+                                    n_logit.float(), y_noise, pos_weight=pos_weight_t
+                                )
+                                mb_loss = mb_loss + args.noise_loss_weight * bce
+                        (mb_loss * scale).backward()
+                        step_loss_t.add_(mb_loss.detach(), alpha=scale)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    optimizer.step()
+                    scheduler.step()
 
-                if stop_requested:
-                    _save_resume(epoch, b_idx + 1, finished=False)
-                    print(f"[{args.name}] Paused cleanly. Re-run with --resume to continue.", flush=True)
-                    return
+                    if ema_state is not None:
+                        with torch.no_grad():
+                            d_eff = min(ema_decay, (1.0 + global_step) / (10.0 + global_step))
+                            if use_foreach_ema:
+                                torch._foreach_mul_(ema_fp_dsts, d_eff)
+                                torch._foreach_add_(ema_fp_dsts, ema_fp_srcs, alpha=1.0 - d_eff)
+                                if ema_nonfp_keys:
+                                    sd_cur = model.state_dict()
+                                    for k in ema_nonfp_keys:
+                                        ema_state[k].copy_(sd_cur[k])
+                            else:
+                                for k, v in model.state_dict().items():
+                                    if v.is_floating_point():
+                                        ema_state[k].mul_(d_eff).add_(v.detach().float(), alpha=1.0 - d_eff)
+                                    else:
+                                        ema_state[k].copy_(v)
 
-                if args.save_every_sec > 0 and (time.perf_counter() - last_save_t) >= args.save_every_sec:
-                    _save_resume(epoch, b_idx + 1, finished=False)
+                    global_step += 1
+                    running_loss_t.add_(step_loss_t)
+                    running_steps += 1
+
+                    # Only release cached blocks under real pressure (>8.4 GB, every 128 steps);
+                    # calling empty_cache() every 16 steps stalled Windows WDDM unnecessarily.
+                    if device.type == "cuda" and (global_step & 127) == 0 and torch.cuda.memory_reserved() > 8_400_000_000:
+                        torch.cuda.empty_cache()
+
+                    if global_step % args.log_every == 0 or global_step == 1:
+                        avg_l = float(running_loss_t.item()) / running_steps
+                        lr_cur = optimizer.param_groups[-1]["lr"]
+                        elapsed_total = prior_elapsed + (time.perf_counter() - t_start)
+                        print(
+                            f"epoch={epoch}/{args.epochs} step={global_step}/{total_steps} "
+                            f"loss={avg_l:.4f} lr={lr_cur:.6f} elapsed={elapsed_total:.1f}s",
+                            flush=True,
+                        )
+                        running_loss_t.zero_()
+                        running_steps = 0
+
+                    if stop_requested:
+                        _save_resume(epoch, b_idx + 1, finished=False, crop_bg_state=rng_snap)
+                        print(f"[{args.name}] Paused cleanly. Re-run with --resume to continue.", flush=True)
+                        return
+
+                    if args.save_every_sec > 0 and (time.perf_counter() - last_save_t) >= args.save_every_sec:
+                        _save_resume(epoch, b_idx + 1, finished=False, crop_bg_state=rng_snap)
+            finally:
+                prefetch_stop.set()
+                try:
+                    while not prefetch_q.empty():
+                        prefetch_q.get_nowait()
+                except queue.Empty:
+                    pass
+                pf_thread.join(timeout=5.0)
 
             eval_bs = min(512, args.batch_size) if need_bytes else min(1024, args.batch_size)
             if device.type == "cuda":
@@ -844,11 +1199,11 @@ def train_experiment(args: argparse.Namespace) -> None:
     model.load_state_dict(best_state)
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    final_metrics, dev_logits, dev_noise, dev_y = evaluate_dev(
-        model, dev_ds, device, batch_size=min(512, args.batch_size) if need_bytes else min(1024, args.batch_size)
+    final_metrics, cal_logits, cal_noise, cal_y = evaluate_dev(
+        model, cal_ds, device, batch_size=min(512, args.batch_size) if need_bytes else min(1024, args.batch_size)
     )
     temp, rel_thresh, noise_thresh, ece, cal_nll = fit_temperature_and_threshold(
-        dev_logits, dev_y, dev_ds.kinds, dev_noise
+        cal_logits, cal_y, cal_ds.kinds, cal_noise
     )
     model.temperature.fill_(temp)  # type: ignore[operator]
 
@@ -915,7 +1270,7 @@ def main() -> None:
     parser.add_argument("--ema-decay", type=float, default=0.0)
     parser.add_argument("--dyn-crop-prob", type=float, default=0.0)
     parser.add_argument("--max-train-samples", type=int, default=0)
-    parser.add_argument("--max-long-micro-bsz", type=int, default=448)
+    parser.add_argument("--max-long-micro-bsz", type=int, default=768)
     parser.add_argument("--kd-alpha", type=float, default=0.0)
     parser.add_argument("--kd-temp", type=float, default=2.0)
     parser.add_argument("--dirty-gp-thresh", type=float, default=0.02)

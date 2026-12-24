@@ -136,3 +136,56 @@ def test_wili_fixes_and_pinyin_stripping() -> None:
     assert _dominant_script("Привет мир")[0] == "Cyrl"
     assert _dominant_script("3tazar, mahek?")[0] == "Latn"
 
+
+def test_decontam_v2_short_and_space_folded(tmp_path: Path) -> None:
+    idx = DecontamIndex()
+    idx.add_text("hao de")
+    idx.add_text("ni zai gan ma")
+    idx.add_text("ok")
+
+    assert idx.is_contaminated("hao de")
+    assert idx.is_contaminated("HAO DE!")
+    assert idx.is_contaminated("nizaiganma")
+    assert not idx.is_contaminated("ok")
+    assert not idx.is_contaminated("fresh text")
+
+    p = tmp_path / "decontam_v2.json.zst"
+    idx.save(p)
+    reloaded = DecontamIndex.load(p)
+    assert reloaded.is_contaminated("hao de")
+    assert reloaded.is_contaminated("nizaiganma")
+    assert not reloaded.is_contaminated("ok")
+
+
+def test_taxonomy_zho_default_and_t8_strict_abstention() -> None:
+    from bench.baselines import DetectorAdapter
+    from bench.taxonomy import ISO3_DEFAULT_SCRIPT
+
+    assert ISO3_DEFAULT_SCRIPT["zho"] == "Hans"
+    assert normalize_raw_label("zho") == "zho_Hans"
+
+    class _DummyAdapter(DetectorAdapter):
+        name = "dummy"
+        display_name = "Dummy"
+
+        def load(self) -> None:
+            return None
+
+        def supported_labels(self) -> set[str]:
+            return {"deu_Latn", "eng_Latn", "zho_Hans"}
+
+        def predict_one(self, sample_id: str, text: str) -> Prediction:
+            if text == "chinese":
+                return Prediction(sample_id, "zho_Hans", prob=0.95, top_k=[("zho_Hans", 0.95)])
+            return Prediction(sample_id, "deu_Latn", prob=0.9, top_k=[("deu_Latn", 0.9)])
+
+    ad = _DummyAdapter()
+    # Out-of-set prediction must abstain rather than leak deu_Latn
+    out = ad.predict_with_candidates("s1", "hallo", ["eng_Latn", "fra_Latn"])
+    assert out.pred is None
+    assert out.prob == 0.0
+    # Native zho_Hans must NOT collapse onto romanized zho_Latn candidate
+    out_rom = ad.predict_with_candidates("s2", "chinese", ["zho_Latn", "eng_Latn"])
+    assert out_rom.pred is None
+
+

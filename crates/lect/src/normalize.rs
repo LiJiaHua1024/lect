@@ -428,12 +428,12 @@ pub fn normalize_antspeak_into<'a>(text: &'a str, buf: &'a mut String) -> &'a st
             continue;
         }
         let mut chars = tok.chars();
-        if let Some(first) = chars.next()
-            && chars.next().is_none()
-        {
-            let cp = first as u32;
-            if cp >= 128 || (65..=90).contains(&cp) || (97..=122).contains(&cp) {
-                alpha_single += 1;
+        if let Some(first) = chars.next() {
+            if chars.next().is_none() {
+                let cp = first as u32;
+                if cp >= 128 || (65..=90).contains(&cp) || (97..=122).contains(&cp) {
+                    alpha_single += 1;
+                }
             }
         }
         check_n += 1;

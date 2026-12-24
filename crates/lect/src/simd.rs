@@ -1,39 +1,82 @@
-//! Runtime-dispatched AVX2+FMA SIMD microkernels with clean portable scalar fallbacks.
+//! Runtime-dispatched AVX2+FMA, ARM64 NEON, and WebAssembly `simd128` microkernels
+//! with clean portable scalar fallbacks.
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 use std::sync::OnceLock;
 
 #[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
 pub fn has_avx2_fma() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        static FLAG: OnceLock<bool> = OnceLock::new();
+        *FLAG.get_or_init(|| {
             std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
-        }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        {
-            false
-        }
-    })
+        })
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+#[inline]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn has_aarch64_dotprod() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static FLAG: OnceLock<bool> = OnceLock::new();
+        *FLAG.get_or_init(|| std::arch::is_aarch64_feature_detected!("dotprod"))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// Whether this CPU supports hardware-accelerated packed `u7 x i8` GEMM/GEMV.
+#[inline]
+pub fn has_fast_qgemm() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        has_avx2_fma()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        true
+    }
+    #[cfg(not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        false
+    }
 }
 
 #[inline]
 #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
 pub fn has_avx2_fma_f16c() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        static FLAG: OnceLock<bool> = OnceLock::new();
+        *FLAG.get_or_init(|| {
             std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
                 && std::arch::is_x86_feature_detected!("f16c")
-        }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        {
-            false
-        }
-    })
+        })
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
 }
 
 #[inline]
@@ -47,8 +90,15 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() && a.len() >= 16 {
-        // Safety: runtime-checked AVX2+FMA support and equal slice lengths.
         return unsafe { dot_f32_avx2(a, b) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if a.len() >= 8 {
+        return unsafe { crate::simd_neon::dot_f32_neon(a, b) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if a.len() >= 8 {
+        return unsafe { crate::simd_wasm::dot_f32_wasm(a, b) };
     }
     dot_f32_scalar(a, b)
 }
@@ -81,8 +131,17 @@ pub fn acc_i8_scaled(acc: &mut [f32], row: &[i8], scale: f32) {
     debug_assert_eq!(acc.len(), row.len());
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() && acc.len() >= 8 {
-        // Safety: runtime-checked AVX2+FMA support and equal slice lengths.
         unsafe { acc_i8_scaled_avx2(acc, row, scale) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if acc.len() >= 16 {
+        unsafe { crate::simd_neon::acc_i8_scaled_neon(acc, row, scale) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if acc.len() >= 16 {
+        unsafe { crate::simd_wasm::acc_i8_scaled_wasm(acc, row, scale) };
         return;
     }
     for (a, &q) in acc.iter_mut().zip(row.iter()) {
@@ -98,8 +157,17 @@ pub fn acc_u4_scaled(acc: &mut [f32], packed: &[u8], scale: f32) {
     debug_assert_eq!(acc.len() % 16, 0);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() && acc.len() >= 16 {
-        // Safety: runtime-checked AVX2+FMA support and validated block-16 lengths.
         unsafe { acc_u4_scaled_avx2(acc, packed, scale) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if acc.len() >= 16 {
+        unsafe { crate::simd_neon::acc_u4_scaled_neon(acc, packed, scale) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if acc.len() >= 16 {
+        unsafe { crate::simd_wasm::acc_u4_scaled_wasm(acc, packed, scale) };
         return;
     }
     let blocks = acc.len() / 16;
@@ -114,8 +182,8 @@ pub fn acc_u4_scaled(acc: &mut [f32], packed: &[u8], scale: f32) {
     }
 }
 
-/// Full register-pinned mean-pooled UINT4 asymmetric EmbeddingBag with hardware F16C + L3 prefetching.
-/// Specialized fast path for `d_emb == 48` (holds all 6 YMM accumulators in CPU registers!).
+/// Full register-pinned mean-pooled UINT4 asymmetric EmbeddingBag with SIMD acceleration.
+/// Specialized fast path for `d_emb == 48` (holds all accumulators in CPU vector registers).
 #[inline]
 pub fn emb_bag_u4_mean(
     acc: &mut [f32],
@@ -133,8 +201,34 @@ pub fn emb_bag_u4_mean(
     let inv_n = 1.0f32 / (hash_ids.len() as f32);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if d_emb == 48 && has_avx2_fma_f16c() {
-        // Safety: runtime-checked AVX2+FMA+F16C and validated d_emb == 48.
+        assert!(emb_scale.len() == emb_min.len());
+        assert!(emb_q.len() >= emb_scale.len() * 24);
+        assert!(hash_ids.iter().all(|&id| (id as usize) < emb_scale.len()));
         unsafe { emb_bag_u4_48_avx2_f16c(acc, hash_ids, emb_q, emb_scale, emb_min, inv_n) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if d_emb == 48 {
+        assert!(emb_scale.len() == emb_min.len());
+        assert!(emb_q.len() >= emb_scale.len() * 24);
+        assert!(hash_ids.iter().all(|&id| (id as usize) < emb_scale.len()));
+        unsafe {
+            crate::simd_neon::emb_bag_u4_48_neon(
+                acc, hash_ids, emb_q, emb_scale, emb_min, inv_n, f16_fallback,
+            )
+        };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if d_emb == 48 {
+        assert!(emb_scale.len() == emb_min.len());
+        assert!(emb_q.len() >= emb_scale.len() * 24);
+        assert!(hash_ids.iter().all(|&id| (id as usize) < emb_scale.len()));
+        unsafe {
+            crate::simd_wasm::emb_bag_u4_48_wasm(
+                acc, hash_ids, emb_q, emb_scale, emb_min, inv_n, f16_fallback,
+            )
+        };
         return;
     }
     acc.fill(0.0);
@@ -169,7 +263,8 @@ pub fn emb_bag_i8_mean(
     let inv_n = 1.0f32 / (hash_ids.len() as f32);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if (d_emb == 48 || d_emb == 64) && has_avx2_fma_f16c() {
-        // Safety: runtime-checked AVX2+FMA+F16C and validated d_emb in {48, 64}.
+        assert!(emb_q.len() >= emb_scale.len() * d_emb);
+        assert!(hash_ids.iter().all(|&id| (id as usize) < emb_scale.len()));
         unsafe { emb_bag_i8_avx2_f16c(acc, hash_ids, emb_q, emb_scale, inv_n) };
         return;
     }
@@ -200,8 +295,17 @@ pub fn gemv_f32_bias_scale(
     debug_assert_eq!(bias.len(), n_out);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() && d_in >= 16 {
-        // Safety: runtime-checked AVX2+FMA and validated dimensions.
         unsafe { gemv_f32_avx2(x, w, bias, out, out_scale) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if d_in >= 8 {
+        unsafe { crate::simd_neon::gemv_f32_neon(x, w, bias, out, out_scale) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if d_in >= 8 {
+        unsafe { crate::simd_wasm::gemv_f32_wasm(x, w, bias, out, out_scale) };
         return;
     }
     for o in 0..n_out {
@@ -216,8 +320,17 @@ pub fn layernorm_f32_inplace(x: &mut [f32], w: &[f32], b: &[f32]) {
     let n = x.len();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() && n >= 16 {
-        // Safety: runtime-checked AVX2+FMA and matching lengths.
         unsafe { layernorm_f32_avx2(x, w, b) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 8 {
+        unsafe { crate::simd_neon::layernorm_f32_neon(x, w, b) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 8 {
+        unsafe { crate::simd_wasm::layernorm_f32_wasm(x, w, b) };
         return;
     }
     let mut sum = 0.0f32;
@@ -242,8 +355,17 @@ pub fn softmax_f32_into(logits: &[f32], out: &mut [f32]) {
     debug_assert_eq!(logits.len(), out.len());
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() && logits.len() >= 16 {
-        // Safety: runtime-checked AVX2+FMA and equal slice lengths.
         unsafe { softmax_f32_avx2(logits, out) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if logits.len() >= 8 {
+        unsafe { crate::simd_neon::softmax_f32_neon(logits, out) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if logits.len() >= 8 {
+        unsafe { crate::simd_wasm::softmax_f32_wasm(logits, out) };
         return;
     }
     let mut max_v = f32::NEG_INFINITY;
@@ -269,8 +391,17 @@ pub fn softmax_f32_into(logits: &[f32], out: &mut [f32]) {
 pub fn silu_inplace(x: &mut [f32]) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() && x.len() >= 8 {
-        // Safety: runtime-checked AVX2+FMA support.
         unsafe { silu_inplace_avx2(x) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if x.len() >= 8 {
+        unsafe { crate::simd_neon::silu_inplace_neon(x) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if x.len() >= 8 {
+        unsafe { crate::simd_wasm::silu_inplace_wasm(x) };
         return;
     }
     for v in x.iter_mut() {
@@ -289,10 +420,23 @@ pub fn add_bias_layernorm_silu_rows(
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() && cols >= 16 {
-        // Safety: runtime-checked AVX2+FMA and slice bounds verified below.
         debug_assert!(h.len() >= rows * cols);
         debug_assert!(bias.len() >= cols && nw.len() >= cols && nb.len() >= cols);
         unsafe { add_bias_layernorm_silu_rows_avx2(h, rows, cols, bias, nw, nb) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if cols >= 8 {
+        debug_assert!(h.len() >= rows * cols);
+        debug_assert!(bias.len() >= cols && nw.len() >= cols && nb.len() >= cols);
+        unsafe { crate::simd_neon::add_bias_layernorm_silu_rows_neon(h, rows, cols, bias, nw, nb) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if cols >= 8 {
+        debug_assert!(h.len() >= rows * cols);
+        debug_assert!(bias.len() >= cols && nw.len() >= cols && nb.len() >= cols);
+        unsafe { crate::simd_wasm::add_bias_layernorm_silu_rows_wasm(h, rows, cols, bias, nw, nb) };
         return;
     }
     for t in 0..rows {
@@ -331,6 +475,24 @@ pub fn add_res_bias_layernorm_silu_rows(
         debug_assert!(h.len() >= rows * cols && res.len() >= rows * cols);
         debug_assert!(bias.len() >= cols && nw.len() >= cols && nb.len() >= cols);
         unsafe { add_res_bias_layernorm_silu_rows_avx2(h, res, rows, cols, bias, nw, nb) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if cols >= 8 {
+        debug_assert!(h.len() >= rows * cols && res.len() >= rows * cols);
+        debug_assert!(bias.len() >= cols && nw.len() >= cols && nb.len() >= cols);
+        unsafe {
+            crate::simd_neon::add_res_bias_layernorm_silu_rows_neon(h, res, rows, cols, bias, nw, nb)
+        };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if cols >= 8 {
+        debug_assert!(h.len() >= rows * cols && res.len() >= rows * cols);
+        debug_assert!(bias.len() >= cols && nw.len() >= cols && nb.len() >= cols);
+        unsafe {
+            crate::simd_wasm::add_res_bias_layernorm_silu_rows_wasm(h, res, rows, cols, bias, nw, nb)
+        };
         return;
     }
     for t in 0..rows {
@@ -424,6 +586,28 @@ pub fn dw_conv5_silu_quantize_u7_rows(
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if cols >= 16 {
+        debug_assert!(h.len() >= rows * cols);
+        debug_assert!(dw_w.len() >= 5 * cols && dw_b.len() >= cols);
+        unsafe {
+            crate::simd_neon::dw_conv5_silu_quantize_u7_rows_neon(
+                h, dw_w, dw_b, rows, cols, k_pad, dilation, row_tmp, out_q, out_min, out_scale,
+            );
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if cols >= 16 {
+        debug_assert!(h.len() >= rows * cols);
+        debug_assert!(dw_w.len() >= 5 * cols && dw_b.len() >= cols);
+        unsafe {
+            crate::simd_wasm::dw_conv5_silu_quantize_u7_rows_wasm(
+                h, dw_w, dw_b, rows, cols, k_pad, dilation, row_tmp, out_q, out_min, out_scale,
+            );
+        }
+        return;
+    }
     let dil = dilation as isize;
     for t in 0..rows {
         row_tmp[..cols].copy_from_slice(&dw_b[..cols]);
@@ -451,7 +635,7 @@ pub fn dw_conv5_silu_quantize_u7_rows(
         }
         let span = hi - lo;
         let dst = &mut out_q[t * k_pad..(t + 1) * k_pad];
-        if span <= 1e-8 {
+        if span <= 1e-8 || !span.is_finite() {
             out_min[t] = lo;
             out_scale[t] = 0.0;
             dst.fill(0);
@@ -483,6 +667,20 @@ pub fn tri_pool_rows(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() && cols >= 16 {
         unsafe { tri_pool_rows_avx2(h, attn_w, attn_b, rows, cols, attn_scores, pooled) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if cols >= 8 {
+        unsafe {
+            crate::simd_neon::tri_pool_rows_neon(h, attn_w, attn_b, rows, cols, attn_scores, pooled)
+        };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if cols >= 8 {
+        unsafe {
+            crate::simd_wasm::tri_pool_rows_wasm(h, attn_w, attn_b, rows, cols, attn_scores, pooled)
+        };
         return;
     }
     let (mean_p, rest) = pooled.split_at_mut(cols);
@@ -630,7 +828,7 @@ mod avx2_impl {
     }
 
     /// Fast 8-wide exp(x) for x in [-20, 20] using Cody-Waite range reduction + degree-5 minimax poly.
-    /// Relative accuracy < 2e-6 everywhere on [-20, 20].
+    /// Relative accuracy < 4e-6 everywhere on [-20, 20].
     #[inline]
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn fast_exp_ps_avx2(x: __m256) -> __m256 {
@@ -1096,11 +1294,9 @@ mod avx2_impl {
 
             for t in 0..rows {
                 let row = ph.add(t * cols);
-                // Pass 1 (2-pass fused): row[c] += bias[c] while tracking sum AND sum_sq
+                // Pass 1: row[c] += bias[c] and compute mean
                 let mut s0 = _mm256_setzero_ps();
                 let mut s1 = _mm256_setzero_ps();
-                let mut q0 = _mm256_setzero_ps();
-                let mut q1 = _mm256_setzero_ps();
                 let mut c = 0usize;
                 while c + 16 <= cols {
                     let v0 = _mm256_add_ps(_mm256_loadu_ps(row.add(c)), _mm256_loadu_ps(pb.add(c)));
@@ -1109,35 +1305,52 @@ mod avx2_impl {
                     _mm256_storeu_ps(row.add(c + 8), v1);
                     s0 = _mm256_add_ps(s0, v0);
                     s1 = _mm256_add_ps(s1, v1);
-                    q0 = _mm256_fmadd_ps(v0, v0, q0);
-                    q1 = _mm256_fmadd_ps(v1, v1, q1);
                     c += 16;
                 }
                 s0 = _mm256_add_ps(s0, s1);
-                q0 = _mm256_add_ps(q0, q1);
                 while c + 8 <= cols {
                     let v0 = _mm256_add_ps(_mm256_loadu_ps(row.add(c)), _mm256_loadu_ps(pb.add(c)));
                     _mm256_storeu_ps(row.add(c), v0);
                     s0 = _mm256_add_ps(s0, v0);
-                    q0 = _mm256_fmadd_ps(v0, v0, q0);
                     c += 8;
                 }
                 let mut sum = hsum256_ps(s0);
-                let mut sum_sq = hsum256_ps(q0);
                 while c < cols {
                     let v = *row.add(c) + *pb.add(c);
                     *row.add(c) = v;
                     sum += v;
-                    sum_sq += v * v;
                     c += 1;
                 }
                 let mean = sum * inv_cols;
-                let var = (sum_sq * inv_cols - mean * mean).max(0.0f32);
-                let inv_std = 1.0f32 / (var + 1e-5f32).sqrt();
                 let vmean = _mm256_set1_ps(mean);
+
+                // Pass 2: exact centered variance sum((v - mean)^2) on L1D-hot row (zero cancellation)
+                let mut q0 = _mm256_setzero_ps();
+                let mut q1 = _mm256_setzero_ps();
+                c = 0;
+                while c + 16 <= cols {
+                    let d0 = _mm256_sub_ps(_mm256_loadu_ps(row.add(c)), vmean);
+                    let d1 = _mm256_sub_ps(_mm256_loadu_ps(row.add(c + 8)), vmean);
+                    q0 = _mm256_fmadd_ps(d0, d0, q0);
+                    q1 = _mm256_fmadd_ps(d1, d1, q1);
+                    c += 16;
+                }
+                q0 = _mm256_add_ps(q0, q1);
+                while c + 8 <= cols {
+                    let d0 = _mm256_sub_ps(_mm256_loadu_ps(row.add(c)), vmean);
+                    q0 = _mm256_fmadd_ps(d0, d0, q0);
+                    c += 8;
+                }
+                let mut var_sum = hsum256_ps(q0);
+                while c < cols {
+                    let d = *row.add(c) - mean;
+                    var_sum += d * d;
+                    c += 1;
+                }
+                let inv_std = 1.0f32 / (var_sum * inv_cols + 1e-5f32).sqrt();
                 let vinv = _mm256_set1_ps(inv_std);
 
-                // Pass 2: LayerNorm affine + fast SiLU (row is L1D-hot!)
+                // Pass 3: LayerNorm affine + fast SiLU (row is L1D-hot!)
                 c = 0;
                 while c + 16 <= cols {
                     let n0 = _mm256_fmadd_ps(
@@ -1192,11 +1405,9 @@ mod avx2_impl {
             for t in 0..rows {
                 let h_row = ph.add(t * cols);
                 let r_row = pr.add(t * cols);
-                // Pass 1 (2-pass fused): h_row[c] += r_row[c] + bias[c] + sum + sum_sq
+                // Pass 1: h_row[c] += r_row[c] + bias[c] and compute mean
                 let mut s0 = _mm256_setzero_ps();
                 let mut s1 = _mm256_setzero_ps();
-                let mut q0 = _mm256_setzero_ps();
-                let mut q1 = _mm256_setzero_ps();
                 let mut c = 0usize;
                 while c + 16 <= cols {
                     let v0 = _mm256_add_ps(
@@ -1211,12 +1422,9 @@ mod avx2_impl {
                     _mm256_storeu_ps(h_row.add(c + 8), v1);
                     s0 = _mm256_add_ps(s0, v0);
                     s1 = _mm256_add_ps(s1, v1);
-                    q0 = _mm256_fmadd_ps(v0, v0, q0);
-                    q1 = _mm256_fmadd_ps(v1, v1, q1);
                     c += 16;
                 }
                 s0 = _mm256_add_ps(s0, s1);
-                q0 = _mm256_add_ps(q0, q1);
                 while c + 8 <= cols {
                     let v0 = _mm256_add_ps(
                         _mm256_loadu_ps(h_row.add(c)),
@@ -1224,25 +1432,45 @@ mod avx2_impl {
                     );
                     _mm256_storeu_ps(h_row.add(c), v0);
                     s0 = _mm256_add_ps(s0, v0);
-                    q0 = _mm256_fmadd_ps(v0, v0, q0);
                     c += 8;
                 }
                 let mut sum = hsum256_ps(s0);
-                let mut sum_sq = hsum256_ps(q0);
                 while c < cols {
                     let v = *h_row.add(c) + *r_row.add(c) + *pb.add(c);
                     *h_row.add(c) = v;
                     sum += v;
-                    sum_sq += v * v;
                     c += 1;
                 }
                 let mean = sum * inv_cols;
-                let var = (sum_sq * inv_cols - mean * mean).max(0.0f32);
-                let inv_std = 1.0f32 / (var + 1e-5f32).sqrt();
                 let vmean = _mm256_set1_ps(mean);
+
+                // Pass 2: exact centered variance sum((v - mean)^2) on L1D-hot row
+                let mut q0 = _mm256_setzero_ps();
+                let mut q1 = _mm256_setzero_ps();
+                c = 0;
+                while c + 16 <= cols {
+                    let d0 = _mm256_sub_ps(_mm256_loadu_ps(h_row.add(c)), vmean);
+                    let d1 = _mm256_sub_ps(_mm256_loadu_ps(h_row.add(c + 8)), vmean);
+                    q0 = _mm256_fmadd_ps(d0, d0, q0);
+                    q1 = _mm256_fmadd_ps(d1, d1, q1);
+                    c += 16;
+                }
+                q0 = _mm256_add_ps(q0, q1);
+                while c + 8 <= cols {
+                    let d0 = _mm256_sub_ps(_mm256_loadu_ps(h_row.add(c)), vmean);
+                    q0 = _mm256_fmadd_ps(d0, d0, q0);
+                    c += 8;
+                }
+                let mut var_sum = hsum256_ps(q0);
+                while c < cols {
+                    let d = *h_row.add(c) - mean;
+                    var_sum += d * d;
+                    c += 1;
+                }
+                let inv_std = 1.0f32 / (var_sum * inv_cols + 1e-5f32).sqrt();
                 let vinv = _mm256_set1_ps(inv_std);
 
-                // Pass 2: affine + fast SiLU (h_row is L1D-hot!)
+                // Pass 3: affine + fast SiLU (h_row is L1D-hot!)
                 c = 0;
                 while c + 16 <= cols {
                     let n0 = _mm256_fmadd_ps(
@@ -1496,7 +1724,7 @@ mod avx2_impl {
                 // Pass 2: quantize L1-hot `row_tmp` straight into `out_q[t * k_pad..]` (32-wide!)
                 let pq = pq_base.add(t * k_pad);
                 let span = hi - lo;
-                if span <= 1e-8 {
+                if span <= 1e-8 || !span.is_finite() {
                     *pmin.add(t) = lo;
                     *psc.add(t) = 0.0;
                     std::ptr::write_bytes(pq, 0, k_pad);
@@ -1683,3 +1911,79 @@ use avx2_impl::{
     dw_conv5_silu_rows_avx2, emb_bag_i8_avx2_f16c, emb_bag_u4_48_avx2_f16c, gemv_f32_avx2,
     layernorm_f32_avx2, silu_inplace_avx2, softmax_f32_avx2, tri_pool_rows_avx2,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scalar_add_bias_ln_silu_ref(
+        h: &mut [f32],
+        rows: usize,
+        cols: usize,
+        bias: &[f32],
+        nw: &[f32],
+        nb: &[f32],
+    ) {
+        let inv = 1.0f64 / (cols as f64);
+        for t in 0..rows {
+            let row = &mut h[t * cols..(t + 1) * cols];
+            let mut sum = 0.0f64;
+            for c in 0..cols {
+                row[c] += bias[c];
+                sum += row[c] as f64;
+            }
+            let mean = sum * inv;
+            let mut var = 0.0f64;
+            for &v in row.iter() {
+                let d = (v as f64) - mean;
+                var += d * d;
+            }
+            let inv_std = 1.0f64 / (var * inv + 1e-5f64).sqrt();
+            for c in 0..cols {
+                let norm = ((row[c] as f64) - mean) * inv_std * (nw[c] as f64) + (nb[c] as f64);
+                row[c] = silu_scalar(norm as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn layernorm_two_pass_matches_f64_reference_under_large_mean() {
+        // Large mean + tiny variance would suffer catastrophic cancellation in single-pass E[x^2]-E[x]^2.
+        let rows = 3usize;
+        let cols = 192usize;
+        let mut h_simd = vec![0.0f32; rows * cols];
+        let mut bias = vec![0.0f32; cols];
+        let mut nw = vec![1.0f32; cols];
+        let mut nb = vec![0.0f32; cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let offset = if r == 1 { 5000.0 } else { 0.5 };
+                h_simd[r * cols + c] = offset + ((c as f32) * 0.013).sin() * 0.05;
+            }
+        }
+        for c in 0..cols {
+            bias[c] = ((c as f32) * 0.07).cos() * 0.02;
+            nw[c] = 0.8 + 0.4 * ((c as f32) * 0.11).sin().abs();
+            nb[c] = ((c as f32) * 0.05).sin() * 0.1;
+        }
+
+        let mut h_ref = h_simd.clone();
+        scalar_add_bias_ln_silu_ref(&mut h_ref, rows, cols, &bias, &nw, &nb);
+        add_bias_layernorm_silu_rows(&mut h_simd, rows, cols, &bias, &nw, &nb);
+
+        let max_diff_all = h_simd
+            .iter()
+            .zip(h_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_diff_normal = h_simd[..cols]
+            .iter()
+            .zip(h_ref[..cols].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // Normal scale matches f64 reference to ~1e-5; extreme 100_000:1 mean/std row stays
+        // within f32 mean-rounding (~1e-3) instead of suffering single-pass catastrophic cancellation (> 1.0).
+        assert!(max_diff_normal < 1e-5, "normal LayerNorm diff too large: {max_diff_normal}");
+        assert!(max_diff_all < 2e-3, "large-mean LayerNorm diff too large: {max_diff_all}");
+    }
+}

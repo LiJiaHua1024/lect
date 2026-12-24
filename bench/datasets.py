@@ -688,14 +688,20 @@ def load_lince_code_switching(
     tbl_h = pq.read_table(pq_h)
     hin_rows: list[Sample] = []
     for idx, (toks, lbls) in enumerate(zip(tbl_h["sentence"].to_pylist(), tbl_h["labels"].to_pylist())):
-        # Drop @mentions and URLs when checking linguistic mix, keep original text for realistic tweet feel
-        clean_toks = [t for t in toks if not str(t).startswith(("http://", "https://"))]
-        text = _join_tokens([str(t) for t in clean_toks])
+        # Drop URLs from both tokens and labels so URL tokens do not skew matrix language ratios
+        clean_pairs = [
+            (str(t), lbl)
+            for t, lbl in zip(toks, lbls, strict=False)
+            if not str(t).startswith(("http://", "https://"))
+        ]
+        clean_toks = [t for t, _ in clean_pairs]
+        clean_lbls = [lbl for _, lbl in clean_pairs]
+        text = _join_tokens(clean_toks)
         if len(text) < 10:
             continue
         all_texts.append(text)
-        c1 = sum(1 for x in lbls if x == "lang1")  # English
-        c2 = sum(1 for x in lbls if x == "lang2")  # Romanized Hindi
+        c1 = sum(1 for x in clean_lbls if x == "lang1")  # English
+        c2 = sum(1 for x in clean_lbls if x == "lang2")  # Romanized Hindi
         if c1 < 2 or c2 < 2:
             continue
         total = c1 + c2
@@ -734,11 +740,16 @@ def load_lince_code_switching(
         nonlocal sent_idx
         if not cur_toks:
             return
-        text = _join_tokens([t for t in cur_toks if not t.startswith(("http://", "https://"))])
+        clean_pairs = [
+            (t, lg)
+            for t, lg in zip(cur_toks, cur_langs, strict=False)
+            if not t.startswith(("http://", "https://"))
+        ]
+        text = _join_tokens([t for t, _ in clean_pairs])
         if len(text) >= 10:
             all_texts.append(text)
-            c_en = sum(1 for x in cur_langs if x == "eng")
-            c_es = sum(1 for x in cur_langs if x == "spa")
+            c_en = sum(1 for _, x in clean_pairs if x == "eng")
+            c_es = sum(1 for _, x in clean_pairs if x == "spa")
             if c_en >= 2 and c_es >= 2:
                 tot = c_en + c_es
                 r_en = c_en / tot

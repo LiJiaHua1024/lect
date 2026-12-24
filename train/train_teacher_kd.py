@@ -324,7 +324,13 @@ def cmd_train(args: argparse.Namespace) -> None:
         tr_texts, tr_y, _ = _sample_stratified_train(args.data_dir / "train.jsonl.zst", args.max_train, args.seed)
         tr_ids, tr_offs = _tokenize_to_csr(tokenizer, tr_texts, args.max_len)
         del tr_texts
-        dv_texts, dv_y, dv_k = _load_dev(args.data_dir / "dev.jsonl.zst")
+        dev_file = (
+            args.data_dir / "val_select.jsonl.zst"
+            if (args.data_dir / "val_select.jsonl.zst").exists()
+            else args.data_dir / "dev.jsonl.zst"
+        )
+        print(f"[teacher] Loading validation split from {dev_file.name}...", flush=True)
+        dv_texts, dv_y, dv_k = _load_dev(dev_file)
         dv_ids, dv_offs = _tokenize_to_csr(tokenizer, dv_texts, args.max_len)
         del dv_texts
         np.savez(
@@ -346,6 +352,8 @@ def cmd_train(args: argparse.Namespace) -> None:
         config=cfg,
         attn_implementation="sdpa",
     )
+    if args.grad_checkpoint:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.to(device)
     total_params = sum(p.numel() for p in model.parameters())
     print(f"[teacher] Model ready: {args.model_id} ({total_params/1e6:.1f}M params) | Train={len(tr_y):,} | Dev={len(dv_y):,}", flush=True)
@@ -390,6 +398,14 @@ def cmd_train(args: argparse.Namespace) -> None:
         start_batch = int(ckpt["next_batch"])
         best_loss = float(ckpt["best_loss"])
         prior_elapsed = float(ckpt.get("elapsed_sec", 0.0))
+        rng_state = ckpt.get("rng_state")
+        if isinstance(rng_state, dict):
+            if rng_state.get("numpy") is not None:
+                np.random.set_state(rng_state["numpy"])
+            if rng_state.get("torch") is not None:
+                torch.set_rng_state(rng_state["torch"])
+            if device.type == "cuda" and rng_state.get("cuda") is not None:
+                torch.cuda.set_rng_state_all(rng_state["cuda"])
         print(
             f"[teacher] RESUMED next_ep={start_epoch}/{args.epochs} next_batch={start_batch} "
             f"step={global_step}/{total_steps} best_loss={best_loss:.4f}",
@@ -423,6 +439,11 @@ def cmd_train(args: argparse.Namespace) -> None:
                 "best_loss": best_loss,
                 "elapsed_sec": round(prior_elapsed + (time.perf_counter() - t_start), 1),
                 "finished": finished,
+                "rng_state": {
+                    "numpy": np.random.get_state(),
+                    "torch": torch.get_rng_state(),
+                    "cuda": torch.cuda.get_rng_state_all() if device.type == "cuda" else None,
+                },
             },
             resume_path,
         )
@@ -445,13 +466,14 @@ def cmd_train(args: argparse.Namespace) -> None:
 
                 bsz_cur = len(idx)
                 seq_l = int(inp.size(1))
-                # Match measured RTX 4070S BF16 SDPA VRAM curve (< 6.0 GB peak alloc, zero WDDM spill)
+                # Respect args.micro_batch_size cap to avoid Windows WDDM VRAM spill on 395M Glot500
+                mb_cap = max(8, int(args.micro_batch_size))
                 if seq_l >= 72:
-                    micro_bsz = min(bsz_cur, 64)
+                    micro_bsz = min(bsz_cur, mb_cap)
                 elif seq_l >= 40:
-                    micro_bsz = min(bsz_cur, 96)
+                    micro_bsz = min(bsz_cur, int(mb_cap * 1.5))
                 else:
-                    micro_bsz = min(bsz_cur, 128)
+                    micro_bsz = min(bsz_cur, mb_cap * 2)
 
                 optimizer.zero_grad(set_to_none=True)
                 step_loss = 0.0
@@ -472,7 +494,7 @@ def cmd_train(args: argparse.Namespace) -> None:
                 run_loss += step_loss
                 run_steps += 1
 
-                if device.type == "cuda" and (global_step & 31) == 0 and torch.cuda.memory_reserved() > 7_000_000_000:
+                if device.type == "cuda" and (global_step & 31) == 0 and torch.cuda.memory_reserved() > 8_800_000_000:
                     torch.cuda.empty_cache()
 
                 if global_step % args.log_every == 0 or global_step == 1:
@@ -563,11 +585,17 @@ def cmd_cache_logits(args: argparse.Namespace) -> None:
     model.load_state_dict(ckpt["state_dict"])
     model.to(device).eval()
 
-    # Optional Cross-Architecture Ensemble with calibrated Stage-1 HashLinearNet
+    # Optional 2-way or 3-way Cross-Architecture Ensemble with calibrated Stage-1 HashLinear & Stage-2 ByteCNN
     s1_model: nn.Module | None = None
     s1_temp = 1.0
     train_s1_ds: MemCachedSplit | None = None
+    s2_model: nn.Module | None = None
+    s2_temp = 1.0
+    train_s2_ds: MemCachedSplit | None = None
     w_xlmr = float(args.w_xlmr)
+    w_s2 = float(args.w_s2) if (args.s2_ckpt is not None and args.s2_ckpt.exists()) else 0.0
+    w_s1 = 0.0
+
     if args.s1_ckpt is not None and args.s1_ckpt.exists():
         s1_ckpt = torch.load(args.s1_ckpt, map_location="cpu", weights_only=False)
         s1_model = build_model_from_config(s1_ckpt["config"]).to(device).eval()
@@ -578,33 +606,75 @@ def cmd_cache_logits(args: argparse.Namespace) -> None:
         train_s1_ds = MemCachedSplit(
             args.data_dir / "cache", "train", need_hash=True, need_bytes=False, mmap=True, hash_mask=h_mask
         )
+
+    if args.s2_ckpt is not None and args.s2_ckpt.exists():
+        s2_ckpt = torch.load(args.s2_ckpt, map_location="cpu", weights_only=False)
+        s2_model = build_model_from_config(s2_ckpt["config"]).to(device).eval()
+        s2_model.load_state_dict(s2_ckpt["state_dict"])
+        s2_temp = float(s2_ckpt.get("temperature", 1.0))
+        train_s2_ds = MemCachedSplit(
+            args.data_dir / "cache", "train", need_hash=False, need_bytes=True, mmap=True
+        )
+
+    if s1_model is not None and s2_model is not None:
+        w_s1 = max(0.0, 1.0 - w_xlmr - w_s2)
         print(
-            f"[cache-logits] Cross-Arch Ensemble mode: {(1.0-w_xlmr):.2f}*Stage1(T={s1_temp}) + {w_xlmr:.2f}*{model_id}(T={temp_t})",
+            f"[cache-logits] 3-Way Cross-Arch Ensemble: "
+            f"{w_s1:.2f}*Stage1(T={s1_temp}) + {w_s2:.2f}*Stage2(T={s2_temp}) + {w_xlmr:.2f}*{model_id}(T={temp_t})",
+            flush=True,
+        )
+    elif s1_model is not None:
+        w_s1 = max(0.0, 1.0 - w_xlmr)
+        print(
+            f"[cache-logits] 2-Way Cross-Arch Ensemble: {w_s1:.2f}*Stage1(T={s1_temp}) + {w_xlmr:.2f}*{model_id}(T={temp_t})",
+            flush=True,
+        )
+    elif s2_model is not None:
+        w_s2 = max(0.0, 1.0 - w_xlmr)
+        print(
+            f"[cache-logits] 2-Way Cross-Arch Ensemble: {w_s2:.2f}*Stage2(T={s2_temp}) + {w_xlmr:.2f}*{model_id}(T={temp_t})",
             flush=True,
         )
 
     train_path = args.data_dir / "train.jsonl.zst"
     cache_dir = args.data_dir / "cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    n_total = train_s1_ds.n if train_s1_ds is not None else _count_jsonl_zst(train_path)
-    print(f"[cache-logits] Scoring {n_total:,} train rows (max_len={max_len})...", flush=True)
+    n_total = (
+        train_s1_ds.n
+        if train_s1_ds is not None
+        else (train_s2_ds.n if train_s2_ds is not None else _count_jsonl_zst(train_path))
+    )
+    print(f"[cache-logits] Scoring {n_total:,} train rows (max_len={max_len}, top_k={args.top_k}, T={args.kd_temp})...", flush=True)
 
-    idx_path = cache_dir / "teacher_top8_idx.npy"
-    log_path = cache_dir / "teacher_top8_logits.npy"
+    top_k = int(args.top_k)
+    kd_temp = float(args.kd_temp)
+    idx_path = cache_dir / f"teacher_top{top_k}_idx.npy"
+    log_path = cache_dir / f"teacher_top{top_k}_logits.npy"
     gp_path = cache_dir / "teacher_gold_prob.npy"
+    lse1_path = cache_dir / "teacher_lse.npy"
+    lset_path = cache_dir / "teacher_lse_tau.npy"
+    meta_path = cache_dir / "teacher_kd_meta.json"
     prog_path = cache_dir / "teacher_cache_progress.json"
 
     done_rows = 0
-    if args.resume and prog_path.exists() and idx_path.exists():
+    if args.resume and prog_path.exists() and idx_path.exists() and lse1_path.exists() and lset_path.exists():
         done_rows = int(json.loads(prog_path.read_text(encoding="utf-8"))["done_rows"])
         mm_idx = open_memmap(idx_path, mode="r+")
         mm_log = open_memmap(log_path, mode="r+")
         mm_gp = open_memmap(gp_path, mode="r+")
+        mm_lse1 = open_memmap(lse1_path, mode="r+")
+        mm_lset = open_memmap(lset_path, mode="r+")
         print(f"[cache-logits] Resuming from row {done_rows:,}/{n_total:,}", flush=True)
     else:
-        mm_idx = open_memmap(idx_path, mode="w+", dtype=np.uint8, shape=(n_total, 8))
-        mm_log = open_memmap(log_path, mode="w+", dtype=np.float16, shape=(n_total, 8))
+        mm_idx = open_memmap(idx_path, mode="w+", dtype=np.uint8, shape=(n_total, top_k))
+        mm_log = open_memmap(log_path, mode="w+", dtype=np.float16, shape=(n_total, top_k))
         mm_gp = open_memmap(gp_path, mode="w+", dtype=np.float16, shape=(n_total,))
+        mm_lse1 = open_memmap(lse1_path, mode="w+", dtype=np.float16, shape=(n_total,))
+        mm_lset = open_memmap(lset_path, mode="w+", dtype=np.float16, shape=(n_total,))
+        meta_path.write_text(
+            json.dumps({"top_k": top_k, "kd_temp": kd_temp, "num_classes": NUM_CLASSES}, indent=2),
+            encoding="utf-8",
+        )
 
     t0 = time.perf_counter()
     chunk_sz = args.chunk_size
@@ -625,7 +695,7 @@ def cmd_cache_logits(args: argparse.Namespace) -> None:
         lens = np.fromiter((len(s) for s in enc), dtype=np.int32, count=m)
         order = np.argsort(lens, kind="mergesort")
 
-        # Precompute Stage-1 calibrated logits for the whole chunk in ~0.8s if ensemble enabled
+        # Precompute Stage-1 and/or Stage-2 calibrated logits for the chunk if ensemble enabled
         s1_chunk_logits: np.ndarray | None = None
         if s1_model is not None and train_s1_ds is not None:
             s1_chunk_logits = np.empty((m, NUM_CLASSES), dtype=np.float32)
@@ -637,9 +707,24 @@ def cmd_cache_logits(args: argparse.Namespace) -> None:
                     lg1 = s1_model(h_ids, h_off, b_ids, st).float() / s1_temp
                 s1_chunk_logits[s0:s1] = lg1.cpu().numpy()
 
-        out_idx = np.empty((m, 8), dtype=np.uint8)
-        out_log = np.empty((m, 8), dtype=np.float16)
+        s2_chunk_logits: np.ndarray | None = None
+        if s2_model is not None and train_s2_ds is not None:
+            s2_chunk_logits = np.empty((m, NUM_CLASSES), dtype=np.float32)
+            assert train_s2_ds.byte_lens is not None
+            g_all = np.arange(start_row, start_row + m, dtype=np.int64)
+            s2_ord = np.argsort(train_s2_ds.byte_lens[g_all], kind="mergesort")
+            for s0 in range(0, m, 512):
+                sub_s2 = s2_ord[s0 : min(m, s0 + 512)]
+                h_ids, h_off, b_ids, st, _ = train_s2_ds.get_batch(g_all[sub_s2], device, pad_mult=16)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    lg2 = s2_model(h_ids, h_off, b_ids, st).float() / s2_temp
+                s2_chunk_logits[sub_s2] = lg2.cpu().numpy()
+
+        out_idx = np.empty((m, top_k), dtype=np.uint8)
+        out_log = np.empty((m, top_k), dtype=np.float16)
         out_gp = np.empty(m, dtype=np.float16)
+        out_lse1 = np.empty(m, dtype=np.float16)
+        out_lset = np.empty(m, dtype=np.float16)
 
         for b0 in range(0, m, args.batch_size):
             sub_ord = order[b0 : min(m, b0 + args.batch_size)]
@@ -654,24 +739,36 @@ def cmd_cache_logits(args: argparse.Namespace) -> None:
             att = torch.from_numpy(msk).to(device, non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 logits = model(input_ids=inp, attention_mask=att).logits.float() / temp_t
-            if s1_chunk_logits is not None:
-                lg1_t = torch.from_numpy(s1_chunk_logits[sub_ord]).to(device, non_blocking=True)
-                logits = (1.0 - w_xlmr) * lg1_t + w_xlmr * logits
+            if s1_chunk_logits is not None or s2_chunk_logits is not None:
+                blended = w_xlmr * logits
+                if s1_chunk_logits is not None and w_s1 > 0.0:
+                    blended = blended + w_s1 * torch.from_numpy(s1_chunk_logits[sub_ord]).to(device, non_blocking=True)
+                if s2_chunk_logits is not None and w_s2 > 0.0:
+                    blended = blended + w_s2 * torch.from_numpy(s2_chunk_logits[sub_ord]).to(device, non_blocking=True)
+                logits = blended
             probs = torch.softmax(logits, dim=1)
             y_sub = torch.tensor([ys[j] for j in sub_ord], dtype=torch.long, device=device)
             gp = probs.gather(1, y_sub.unsqueeze(1)).squeeze(1)
-            top_v, top_i = torch.topk(logits, k=8, dim=1)
+            lse1 = torch.logsumexp(logits, dim=1)
+            lset = torch.logsumexp(logits / kd_temp, dim=1)
+            top_v, top_i = torch.topk(logits, k=top_k, dim=1)
 
             out_idx[sub_ord] = top_i.cpu().numpy().astype(np.uint8)
             out_log[sub_ord] = top_v.cpu().numpy().astype(np.float16)
             out_gp[sub_ord] = gp.cpu().numpy().astype(np.float16)
+            out_lse1[sub_ord] = lse1.cpu().numpy().astype(np.float16)
+            out_lset[sub_ord] = lset.cpu().numpy().astype(np.float16)
 
         mm_idx[start_row : start_row + m] = out_idx
         mm_log[start_row : start_row + m] = out_log
         mm_gp[start_row : start_row + m] = out_gp
+        mm_lse1[start_row : start_row + m] = out_lse1
+        mm_lset[start_row : start_row + m] = out_lset
         mm_idx.flush()
         mm_log.flush()
         mm_gp.flush()
+        mm_lse1.flush()
+        mm_lset.flush()
         end_row = start_row + m
         prog_path.write_text(json.dumps({"done_rows": end_row, "total_rows": n_total}), encoding="utf-8")
         el = time.perf_counter() - t0
@@ -703,7 +800,8 @@ def cmd_cache_logits(args: argparse.Namespace) -> None:
     gp_all = np.asarray(mm_gp, dtype=np.float32)
     low_gp = int((gp_all < 0.02).sum())
     print(
-        f"[cache-logits] DONE! Cached {n_total:,} Top-8 logits ({(idx_path.stat().st_size + log_path.stat().st_size + gp_path.stat().st_size)/1e6:.1f} MB) | "
+        f"[cache-logits] DONE! Cached {n_total:,} Top-{top_k} + exact LSE logits "
+        f"({(idx_path.stat().st_size + log_path.stat().st_size + gp_path.stat().st_size + lse1_path.stat().st_size + lset_path.stat().st_size)/1e6:.1f} MB) | "
         f"rows with teacher_gold_prob < 0.02: {low_gp:,} ({low_gp/n_total*100:.2f}%)",
         flush=True,
     )
@@ -863,6 +961,7 @@ def main() -> None:
     p_tr.add_argument("--lr", type=float, default=3e-5)
     p_tr.add_argument("--log-every", type=int, default=200)
     p_tr.add_argument("--save-every-sec", type=int, default=300)
+    p_tr.add_argument("--grad-checkpoint", action="store_true")
     p_tr.add_argument("--resume", action="store_true")
     p_tr.add_argument("--seed", type=int, default=20261214)
 
@@ -870,7 +969,11 @@ def main() -> None:
     p_ca.add_argument("--data-dir", type=Path, default=Path("train/data/scale_v5"))
     p_ca.add_argument("--teacher-ckpt", type=Path, default=Path("train/checkpoints/scale_v5_teacher/teacher_best.pt"))
     p_ca.add_argument("--s1-ckpt", type=Path, default=None)
+    p_ca.add_argument("--s2-ckpt", type=Path, default=None)
     p_ca.add_argument("--w-xlmr", type=float, default=0.35)
+    p_ca.add_argument("--w-s2", type=float, default=0.25)
+    p_ca.add_argument("--top-k", type=int, default=16)
+    p_ca.add_argument("--kd-temp", type=float, default=2.0)
     p_ca.add_argument("--batch-size", type=int, default=384)
     p_ca.add_argument("--chunk-size", type=int, default=200_000)
     p_ca.add_argument("--resume", action="store_true")

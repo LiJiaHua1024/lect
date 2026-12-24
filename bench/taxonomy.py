@@ -145,6 +145,7 @@ ISO3_DEFAULT_SCRIPT: dict[str, str] = {
     for v in ISO1_TO_LABEL.values()
     if "_" in v
 }
+ISO3_DEFAULT_SCRIPT["zho"] = "Hans"
 ISO3_DEFAULT_SCRIPT.update(
     {
         "ace": "Latn",

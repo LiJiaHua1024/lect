@@ -71,7 +71,7 @@ def _select_routed_indices(
     und_id = LABEL_TO_ID["und_Zyyy"]
     st_arr = ds.struct.astype(np.float32)
     clean_prose = _clean_prose_mask_np(st_arr)
-    blens = ds.byte_lens.astype(np.int32)
+    clens = ds.get_char_lens()
 
     routed_mask = np.zeros(ds.n, dtype=bool)
     bsz = 8192
@@ -88,7 +88,7 @@ def _select_routed_indices(
         pred1 = top2_idx[:, 0].cpu().numpy()
 
         early = (
-            (blens[start:end] >= min_len)
+            (clens[start:end] >= min_len)
             & (p1 >= tau)
             & ((p1 - p2) >= margin)
             & (pred1 != zxx_id)
@@ -141,7 +141,7 @@ def _eval_ensemble_dev(
     und_id = LABEL_TO_ID["und_Zyyy"]
     clean_prose = _clean_prose_mask_np(dev_ds.struct.astype(np.float32))
     early = (
-        (dev_ds.byte_lens >= min_len)
+        (dev_ds.get_char_lens() >= min_len)
         & (top1_p >= tau)
         & ((top1_p - top2_p) >= margin)
         & (pred1 != zxx_id)

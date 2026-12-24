@@ -4,6 +4,28 @@ All notable changes to `lect` are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
+### Model & Training
+- Release `lect_v05.lect` (31.41 MB) and `lect_v05_fast.lect` (28.22 MB) at identical disk size to `v0.4.0`, trained on `scale_v6` (8.89M document-disjoint rows with separate `val_select` and `val_cal` splits) using 3-way cross-architecture Exact-LSE Top-16 knowledge distillation (`HashLinear + xlm-roberta-base + cis-lmu/glot500-base`).
+- Enrich Stage-1 and Stage-2 with 4.4M teacher-gated, script-verified, decontaminated 1-word and 2-word phrases (`teacher_gold_prob >= 0.65`), online Title Case / ALL-CAPS jitter, targeted dialect/domain data (colloquial Arabic, Levantine/Maghrebi Arabizi, Title Case titles, food ingredient lists, short chat, noisy web text), and online bit-exact antspeak augmentation.
+- Blind third-party benchmark gains (463,864 untouched samples):
+  - `eld` Official 5-Suite (60L): `94.28% -> 95.45%` (`single-words` `79.87% -> 83.91%`, `word-pairs` `92.95% -> 94.69%`), surpassing `eldc v3` (`94.69%`, `82.01%` 1-word) in both `auto` (`95.45%`) and `fast` (`95.42%`).
+  - `lingua` Official 75-Lang (75L macro): `86.97% -> 89.27%` (`single-words` `74.81% -> 79.61%`, `word-pairs` `88.98% -> 90.97%`; open-set 122L `85.94% -> 88.59%`).
+  - `papluca` 20L: `99.57%` (`20L`) / `99.52%` (`122L` open-set).
+- `LectBench-Full v0.2` (69,605 samples) gains: `T2 Web` Shared-54 F1 `91.3% -> 93.6%`, `T3 Short` Shared-54 F1 `94.7% -> 95.2%` (`1-10 chars` `81.0% -> 83.1%`, `ECE` `0.019 -> 0.017`), `T4 Romanized` covered-25 F1 `89.0% -> 91.1%` (`Arabizi Real` `82.0% -> 86.7%`, `Indic Real` `89.6% -> 91.8%`, `Romaji` `95.0% -> 100.0%`, `Pinyin Compact` `97.5% -> 100.0%`), `T5 Orthography` `92.0% -> 92.4%` (`Cousin Single` `83.1% -> 85.8%`), `T7 Noise` `pAUC@10%` `0.968 -> 0.978` (`Rec@1% FPR` `94.4% -> 96.8%`, default FPR `7.3% -> 4.8%` at `98.0%` recall), and `T8 Prior` `89.2% -> 90.4%`.
+
+### Runtime, SIMD & API
+- Add native multi-language span segmentation (`detect_segments()` / `Segment` / `SegmentOptions`, with Rayon parallel chunk scoring on long documents) across Rust (`crates/lect`), PyO3 (`crates/lect-py`), Python (`lect.detect_segments`, `Detector.detect_segments`), and CLI (`lect --segments`).
+- Add `O(1)` multi-window sampling for long documents (`> 1024` bytes) in `crates/lect/src/engine.rs`, eliminating long-document probability softening and keeping 1 MB document latency around ~31 us.
+- Add explicit ARM64 NEON + dotprod (`sdot`) INT8/UINT4 SIMD kernels (`crates/lect/src/simd_neon.rs`) and WebAssembly `simd128` SIMD kernels (`crates/lect/src/simd_wasm.rs`), plus two-pass centered variance in AVX2 LayerNorm for numerical stability.
+- Add zero-TOCTOU single-handle SHA-256 verification reading directly into one aligned buffer without duplicate copies (`Detector::from_file_verified`, `Detector::from_bytes_verified`, wired into Python `Detector(..., expected_sha256=...)` and official bundle loading).
+
+### Packaging, CI & Benchmark Rigor
+- Add Alpine Linux `musllinux_1_2` (`x86_64` and `aarch64`) wheel targets and a pre-publish `verify` test gate to `.github/workflows/release.yml`, and add `wasm32-unknown-unknown` (`+simd128`) and full-repo `ruff` checks to `.github/workflows/ci.yml`.
+- Fix remaining post-1.85 `let-chain` in `crates/lect/src/normalize.rs` so `crates/lect` builds strictly on `rust-version = "1.85"`.
+- Upgrade `bench/decontam.py` to v2 (short 6-11 char exact hashes + space-folded romanization hashes), fix multilabel macro-F1 unpredicted-gold accounting and T7 `und`/`zxx` abstention scoring in `bench/metrics.py`, enforce strict candidate membership on T8 in `bench/baselines.py`/`bench/runner.py`, and split `train/data_pipeline.py` document-disjointly with separate `val_select`/`val_cal`.
+
 ## [0.4.3] - 2026-12-21
 
 ### Fixed
@@ -75,7 +97,8 @@ All notable changes to `lect` are documented in this file.
 - Support 122 classes (95 native languages/scripts, 25 informal romanizations, plus `zxx_Zxxx` and `und_Zyyy` abstention) via an orthogonal two-stage cascade (`Stage-1 HashLinear -> Stage-2 LayerNorm ByteCNN`).
 - Provide `detect()`, `detect_top_k()`, `detect_batch()`, `Detector`, BCP-47/alias candidate & prior routing, CLI (`lect`, `lect download`, `lect info`, `lect languages`), and dual-mirror SHA-256 model downloads.
 
-[Unreleased]: https://github.com/LiJiaHua1024/lect/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/LiJiaHua1024/lect/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/LiJiaHua1024/lect/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/LiJiaHua1024/lect/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/LiJiaHua1024/lect/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/LiJiaHua1024/lect/compare/v0.4.0...v0.4.1

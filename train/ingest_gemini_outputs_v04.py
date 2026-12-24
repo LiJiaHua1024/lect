@@ -242,9 +242,13 @@ def ingest_v04(
                 if conf == "high" and not decontam.is_contaminated(txt):
                     audit_gold.append({"text": txt, "label": lbl, "src": f"gemini_aud_v04_fix:{meta['src']}"})
 
-    if canary_tot > 0 and canary_ok < int(canary_tot * 0.90):
+    expected_canary_ids = {rid for rid, m in private_meta.items() if m.get("kind") == "canary"}
+    missing_canaries = sorted(expected_canary_ids - seen_aud_ids)
+    expected_total = len(expected_canary_ids)
+    if expected_total == 0 or missing_canaries or canary_ok < int(expected_total * 0.90):
         raise RuntimeError(
-            f"Canary QA FAILED ({canary_ok}/{canary_tot} < 90%)! Failures: {canary_failures[:5]}"
+            f"Canary QA FAILED ({canary_ok}/{expected_total}, missing={len(missing_canaries)})! "
+            f"Failures: {canary_failures[:5]}"
         )
 
     _write_jsonl_zst(out_dir / "task_a_lexicon.jsonl.zst", lex_clean)

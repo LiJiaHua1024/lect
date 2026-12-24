@@ -140,12 +140,23 @@ def run_worker(split: str, model_name: str, out_json: Path) -> None:
     total_inf_s = time.perf_counter() - t_inf0
     rss_peak = _rss_mb()
 
-    # 2. T8 caller-prior / candidate-subset inference
+    # 2. T8 caller-prior / candidate-subset inference (strictly enforce candidate membership)
     t8_samples = [s for s in samples if s.track == "T8_prior" and s.prior_candidates]
     t8_prior_preds: dict[str, Prediction] = {}
     for s in t8_samples:
         assert s.prior_candidates is not None
-        t8_prior_preds[s.id] = adapter.predict_with_candidates(s.id, s.text, s.prior_candidates)
+        raw_p = adapter.predict_with_candidates(s.id, s.text, s.prior_candidates)
+        allowed_gen = {canonicalize_general(c) for c in s.prior_candidates}
+        if raw_p.pred is not None and canonicalize_general(raw_p.pred) not in allowed_gen:
+            raw_p = Prediction(
+                sample_id=s.id,
+                pred=None,
+                prob=0.0,
+                is_reliable=False,
+                top_k=raw_p.top_k,
+                raw_label=raw_p.raw_label,
+            )
+        t8_prior_preds[s.id] = raw_p
 
     # 3. Latency microbenchmark
     latency = _benchmark_latency(adapter, samples)
@@ -303,13 +314,15 @@ def generate_report(split: str, model_results: list[dict[str, Any]]) -> Path:
 
     roc_chart = REPORTS_DIR / f"abstention_roc_{split}.png"
     len_chart = REPORTS_DIR / f"length_decay_{split}.png"
-    featured_roc = ["eldc", "lingua_high", "fasttext_176_bin", "openlid_v3", "glotlid_v4", "py3langid"]
+    base_featured = ["eldc", "lingua_high", "fasttext_176_bin", "openlid_v3", "glotlid_v4", "py3langid"]
+    featured_roc = base_featured + [m for m in roc_map if m not in base_featured and m.startswith("lect")]
+    featured_len = base_featured + [m for m in length_map if m not in base_featured and m.startswith("lect")]
     if roc_map:
         plot_partial_roc(
             roc_map,
             roc_chart,
-            max_fpr=0.05,
-            title=f"LectBench-{split.capitalize()} T7 Noise Abstention (Partial ROC, FPR <= 5%)",
+            max_fpr=0.10,
+            title=f"LectBench-{split.capitalize()} T7 Noise Abstention (Partial ROC, FPR <= 10%)",
             featured_models=featured_roc,
         )
     if length_map:
@@ -318,6 +331,7 @@ def generate_report(split: str, model_results: list[dict[str, Any]]) -> Path:
             len_chart,
             metric_key="all_micro_acc",
             title=f"LectBench-{split.capitalize()} Accuracy vs. Input Length (T1-T3, Shared-54 Languages)",
+            featured_models=featured_len if len(length_map) > 8 else None,
         )
 
     lines: list[str] = []
@@ -330,35 +344,43 @@ def generate_report(split: str, model_results: list[dict[str, Any]]) -> Path:
         )
         lines.append("")
 
-    # Table 1: Main 8-track overview (Covered Macro-F1 / All Macro-F1; T4 uses Macro-F1 across romanized languages)
-    lines.append("## 1. Overall Track Summary")
+    # Table 1: Apples-to-Apples Headline Summary (Shared-54 Native + T4-T8)
+    lines.append("## 1. Apples-to-Apples Multi-Track Summary (Shared-54 Native + T4–T8)")
     lines.append("")
     lines.append(
-        "General native tracks (`T1`, `T2`, `T3`) report **Covered Macro-F1 (All Macro-F1)** with macro-language "
-        "alignment; `T4` reports **Strict Script Macro-F1** across all romanized languages (so 20 Indic languages do not drown out East Asian/Slavic/Arabic romanizations), with Micro-Acc in brackets; "
-        "`T5` reports strict variety/orthography accuracy; `T6` reports All Micro-Acc across loanwords & code-switching; "
-        "`T7` reports partial AUROC@10% FPR; `T8` reports accuracy with caller prior."
+        "Native tracks (`T1`, `T2`, `T3`) are evaluated on **Shared-54**: the exact 54 major languages supported "
+        "jointly by `eldc`, `lingua`, `fastText-176`, `OpenLID-v3`, `GlotLID-v4`, `py3langid`, and `lect` "
+        "(eliminates coverage-count bias; `langdetect` covers 48 of the 54). `T4` reports **All-32 (Covered / nL)** "
+        "Strict Script Macro-F1 across all 32 romanized classes; `T5` reports strict orthography/variety accuracy; "
+        "`T6` reports All Micro-Acc across loanwords & code-switching; `T7` reports partial AUROC@10% FPR; "
+        "`T8` reports accuracy with caller prior."
     )
     lines.append("")
     lines.append(
-        "| Model | Labels | T1 Formal<br>Cov (All) F1 | T2 Web<br>Cov (All) F1 | T3 Short<br>Cov (All) F1 | "
-        "T4 Romanized<br>Macro-F1 [Acc] | T5 Orthog<br>Strict Acc | T6 Mixed<br>All Acc | T7 Noise<br>pAUC@10% | T8 Prior<br>Prior (Base) Acc |"
+        "| Model | Labels | T1 Formal<br>S54 F1 / Acc | T2 Web<br>S54 F1 / Acc | T3 Short<br>S54 F1 / Acc | "
+        "T4 Romanized<br>All-32 (Cov) F1 | T5 Orthog<br>Strict Acc | T6 Mixed<br>All Acc | T7 Noise<br>pAUC@10% | T8 Prior<br>Prior (Base) Acc |"
     )
     lines.append("| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | :---: |")
 
     for r in model_results:
         tr = r["tracks"]
+        s54 = r.get("shared54_tracks") or {}
 
-        def _f1_pair(key: str, tracks_map: dict[str, Any] = tr) -> str:
-            d = tracks_map.get(key, {})
+        def _s54_pair(key: str, m: dict[str, Any] = s54) -> str:
+            d = m.get(key) or {}
             if not d:
                 return "—"
-            return f"{_fmt_pct(d.get('covered_macro_f1'))} ({_fmt_pct(d.get('all_macro_f1'))})"
+            return f"{_fmt_pct(d.get('all_macro_f1'))} / {_fmt_pct(d.get('all_micro_acc'))}"
 
-        t4 = tr.get("T4_romanized", {})
-        t4_mf1 = t4.get("strict_script", {}).get("all_macro_f1")
-        t4_acc = t4.get("strict_script", {}).get("all_micro_acc")
-        t4_str = f"{_fmt_pct(t4_mf1)} [{_fmt_pct(t4_acc)}]"
+        t4 = tr.get("T4_romanized", {}).get("strict_script", {})
+        t4_all_f1 = t4.get("all_macro_f1")
+        t4_cov_f1 = t4.get("covered_macro_f1")
+        t4_cov_n = int(t4.get("covered_classes", 0))
+        t4_str = (
+            f"{_fmt_pct(t4_all_f1)} ({_fmt_pct(t4_cov_f1)} / {t4_cov_n}L)"
+            if t4_cov_n > 0
+            else f"{_fmt_pct(t4_all_f1)} (0.0%)"
+        )
 
         t5 = tr.get("T5_orthography", {}).get("strict", {})
         t6 = tr.get("T6_mixed", {})
@@ -368,42 +390,51 @@ def generate_report(split: str, model_results: list[dict[str, Any]]) -> Path:
         t8_u = t8.get("unconstrained", {}).get("all_micro_acc")
 
         lines.append(
-            f"| `{r['model']}` | {r['supported_label_count']} | {_f1_pair('T1_formal')} | {_f1_pair('T2_web')} | "
-            f"{_f1_pair('T3_short')} | {t4_str} | {_fmt_pct(t5.get('all_micro_acc'))} | "
+            f"| `{r['model']}` | {r['supported_label_count']} | {_s54_pair('T1_formal')} | {_s54_pair('T2_web')} | "
+            f"{_s54_pair('T3_short')} | {t4_str} | {_fmt_pct(t5.get('all_micro_acc'))} | "
             f"{_fmt_pct(t6.get('all_micro_acc'))} | {t7.get('partial_auroc_10pct', 0.0):.3f} | "
             f"{_fmt_pct(t8_p)} ({_fmt_pct(t8_u)}) |"
         )
     lines.append("")
 
-    # Table 1B: Shared-54 Apples-to-Apples Native Comparison
-    lines.append("### 1.1 Apples-to-Apples Native Comparison (Shared-54 Major Languages)")
+    # Table 1.1: Per-Model Covered & Full 652-Language Coverage Breakdown
+    lines.append("### 1.1 Per-Model Covered & Full-Taxonomy Breakdown (652 Languages)")
     lines.append("")
     lines.append(
-        "Evaluated on the exact same 54 major languages supported jointly by `eldc`, `lingua`, `fastText-176`, "
-        "`OpenLID-v3`, `GlotLID-v4`, and `py3langid` (eliminates coverage-count bias; `langdetect` covers 48 of the 54)."
+        "Reports each model's **Covered Macro-F1 `[nL]` (All-652 Macro-F1)** across its own supported native "
+        "languages. Models covering fewer, higher-resource languages appear higher on `Cov F1` even when lower on "
+        "Shared-54 above because harder/mutually-intelligible varieties are excluded from their covered denominator."
     )
     lines.append("")
     lines.append(
-        "| Model | T1 Formal<br>Macro-F1 / Acc | T2 Web (CommonLID)<br>Macro-F1 / Acc | T3 Short (Tatoeba)<br>Macro-F1 / Acc |"
+        "| Model | Labels | T1 Formal<br>Cov [nL] (All) F1 | T2 Web<br>Cov [nL] (All) F1 | T3 Short<br>Cov [nL] (All) F1 | "
+        "T4 Romanized<br>Cov [nL] F1 [Cov Acc] |"
     )
-    lines.append("| :--- | :---: | :---: | :---: |")
+    lines.append("| :--- | ---: | :---: | :---: | :---: | :---: |")
     for r in model_results:
-        s54 = r.get("shared54_tracks") or {}
+        tr = r["tracks"]
 
-        def _s54_pair(key: str, m: dict[str, Any] = s54) -> str:
-            d = m.get(key) or {}
+        def _cov_pair(key: str, tracks_map: dict[str, Any] = tr) -> str:
+            d = tracks_map.get(key, {})
             if not d:
                 return "—"
-            return f"{_fmt_pct(d.get('all_macro_f1'))} / {_fmt_pct(d.get('all_micro_acc'))}"
+            nc = int(d.get("covered_classes", 0))
+            return f"{_fmt_pct(d.get('covered_macro_f1'))} [{nc}L] ({_fmt_pct(d.get('all_macro_f1'))})"
 
-        lines.append(f"| `{r['model']}` | {_s54_pair('T1_formal')} | {_s54_pair('T2_web')} | {_s54_pair('T3_short')} |")
+        t4 = tr.get("T4_romanized", {}).get("strict_script", {})
+        t4_nc = int(t4.get("covered_classes", 0))
+        t4_cov_str = f"{_fmt_pct(t4.get('covered_macro_f1'))} [{t4_nc}L] [{_fmt_pct(t4.get('covered_micro_acc'))}]"
+        lines.append(
+            f"| `{r['model']}` | {r['supported_label_count']} | {_cov_pair('T1_formal')} | "
+            f"{_cov_pair('T2_web')} | {_cov_pair('T3_short')} | {t4_cov_str} |"
+        )
     lines.append("")
 
     # Table 2: T4 Romanized breakdown
-    lines.append("## 2. T4 Informal Romanization Breakdown (Strict Script / Lang-Only Accuracy)")
+    lines.append("## 2. T4 Informal Romanization Breakdown (Strict Script: Covered / All Accuracy)")
     lines.append("")
     t4_subs = [
-        ("bhasha_indic_real", "Indic Real (20)"),
+        ("bhasha_indic_real", "Indic Real (Cov/All)"),
         ("arabizi_real", "Arabizi Real"),
         ("curated_pinyin_spaced", "Pinyin Chat"),
         ("curated_pinyin_compact_v", "Pinyin Compact/v"),
@@ -424,6 +455,10 @@ def generate_report(split: str, model_results: list[dict[str, Any]]) -> Path:
             st = r["subtracks"].get(key)
             if not st:
                 cells.append("—")
+            elif key == "bhasha_indic_real":
+                ca = st["strict"].get("covered_micro_acc")
+                aa = st["strict"].get("all_micro_acc")
+                cells.append(f"{_fmt_pct(ca)} / {_fmt_pct(aa)}")
             else:
                 sa = st["strict"].get("all_micro_acc")
                 la = st["lang_any"].get("all_micro_acc")
@@ -498,25 +533,28 @@ def generate_report(split: str, model_results: list[dict[str, Any]]) -> Path:
     lines.append("## 6. Single-Thread CPU Performance & Resource Footprint")
     lines.append("")
     lines.append(
-        "Note: `Peak RSS Delta` = `rss_peak_mb - rss_before_mb` measured after full evaluation in an isolated subprocess "
-        "(captures lazy-loaded / memory-mapped weights such as `eldc` and `lingua`)."
+        "Note: `Warmup RSS Delta` = `rss_after_warmup_mb - rss_before_mb` after 100-sample warmup; "
+        "`Peak RSS Delta` = `rss_peak_mb - rss_before_mb` after evaluating all 69.6k samples "
+        "(includes lazy-loaded weights plus ~80–100 MB of Python prediction objects held by the harness)."
     )
     lines.append("")
     lines.append(
-        "| Model | Disk (MB) | Load (ms) | Peak RSS Delta (MB) | Short P50 / P95 (µs) | Long P50 / P95 (µs) | Short (MB/s) | Long (MB/s) |"
+        "| Model | Disk (MB) | Load (ms) | Warmup / Peak RSS Delta (MB) | Short P50 / P95 (µs) | Long P50 / P95 (µs) | Short (MB/s) | Long (MB/s) |"
     )
-    lines.append("| :--- | ---: | ---: | ---: | :---: | :---: | ---: | ---: |")
+    lines.append("| :--- | ---: | ---: | :---: | :---: | :---: | ---: | ---: |")
     for r in model_results:
         sysinfo = r["system"]
         ls = r["latency"]["short"]
         ll = r["latency"]["long"]
         disk = f"{sysinfo['model_size_mb']:.2f}" if sysinfo.get("model_size_mb") is not None else "—"
-        if "rss_after_warmup_mb" in sysinfo:
-            peak_delta = max(0.0, float(sysinfo["rss_after_warmup_mb"]) - float(sysinfo.get("rss_before_mb", 0.0)))
-        else:
-            peak_delta = max(0.0, float(sysinfo.get("rss_peak_mb", 0.0)) - float(sysinfo.get("rss_before_mb", 0.0)))
+        warmup_delta = max(0.0, float(sysinfo.get("rss_after_warmup_mb", 0.0)) - float(sysinfo.get("rss_before_mb", 0.0)))
+        peak_rss = max(
+            float(sysinfo.get("rss_peak_mb", 0.0)),
+            float(sysinfo.get("rss_after_warmup_mb", 0.0)),
+        )
+        peak_delta = max(0.0, peak_rss - float(sysinfo.get("rss_before_mb", 0.0)))
         lines.append(
-            f"| `{r['model']}` | {disk} | {sysinfo['cold_load_ms']:.1f} | {peak_delta:.1f} | "
+            f"| `{r['model']}` | {disk} | {sysinfo['cold_load_ms']:.1f} | {warmup_delta:.1f} / {peak_delta:.1f} | "
             f"{ls['p50_us']:.1f} / {ls['p95_us']:.1f} | {ll['p50_us']:.1f} / {ll['p95_us']:.1f} | "
             f"{ls['mb_per_sec']:.2f} | {ll['mb_per_sec']:.2f} |"
         )

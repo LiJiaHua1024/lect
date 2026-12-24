@@ -68,8 +68,50 @@ class Detection:
     @property
     def top_k(self) -> tuple[Candidate, ...]: ...
 
+class Segment:
+    def __init__(
+        self,
+        start: int,
+        end: int,
+        text: str,
+        label: str,
+        language: str,
+        script: str,
+        prob: float,
+        is_reliable: bool,
+        iso639_1: str | None = None,
+        is_romanized: bool = False,
+        is_noise: bool = False,
+    ) -> None: ...
+    @property
+    def start(self) -> int: ...
+    @property
+    def end(self) -> int: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def label(self) -> str: ...
+    @property
+    def language(self) -> str: ...
+    @property
+    def script(self) -> str: ...
+    @property
+    def prob(self) -> float: ...
+    @property
+    def is_reliable(self) -> bool: ...
+    @property
+    def iso639_1(self) -> str | None: ...
+    @property
+    def is_romanized(self) -> bool: ...
+    @property
+    def is_noise(self) -> bool: ...
+
 class NativeEngine:
-    def __init__(self, bundle_path: str | os.PathLike[str]) -> None: ...
+    def __init__(
+        self,
+        bundle_path: str | os.PathLike[str],
+        expected_sha256: str | None = None,
+    ) -> None: ...
     @property
     def model_name(self) -> str: ...
     @property
@@ -112,6 +154,15 @@ class NativeEngine:
         candidates: Sequence[str] | None = None,
         priors: Mapping[str, float] | None = None,
     ) -> list[tuple[str, float, bool, bool, list[tuple[str, float]]]]: ...
+    def detect_segments_obj(
+        self,
+        text: str,
+        mode: str = "auto",
+        candidates: Sequence[str] | None = None,
+        priors: Mapping[str, float] | None = None,
+        min_segment_chars: int = 12,
+        switch_penalty: float = 1.8,
+    ) -> list[Segment]: ...
     def debug_features(self, text: str) -> tuple[list[int], list[float], list[int]]: ...
     def debug_logits(self, text: str) -> tuple[list[float], list[float] | None, float | None]: ...
 

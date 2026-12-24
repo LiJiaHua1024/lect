@@ -65,6 +65,14 @@ def _pack_u4_asym(emb_fp32: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndar
     return np.ascontiguousarray(packed), np.ascontiguousarray(sc_f16.squeeze(1)), np.ascontiguousarray(mn_f16)
 
 
+def _safe_torch_load(path: Path) -> Any:
+    """Prefer safe tensor-only deserialization when checkpoints contain only tensors and primitives."""
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:  # noqa: BLE001
+        return torch.load(path, map_location="cpu", weights_only=False)
+
+
 def export_lect_bundle(
     stage1_path: Path,
     out_path: Path,
@@ -78,7 +86,7 @@ def export_lect_bundle(
 ) -> dict[str, Any]:
     emb_min: np.ndarray | None = None
     if stage1_path.suffix == ".pt":
-        s1_payload = torch.load(stage1_path, map_location="cpu", weights_only=False)
+        s1_payload = _safe_torch_load(stage1_path)
         s1_cfg = s1_payload["config"]
         s1_sd = s1_payload["state_dict"]
         labels = [str(x) for x in s1_payload["labels"]]
@@ -159,7 +167,7 @@ def export_lect_bundle(
     }
 
     if stage2_pt is not None:
-        payload = torch.load(stage2_pt, map_location="cpu", weights_only=False)
+        payload = _safe_torch_load(stage2_pt)
         cfg = payload["config"]
         sd = payload["state_dict"]
         if str(cfg.get("arch")) != "byte_cnn":
@@ -204,20 +212,32 @@ def export_lect_bundle(
         _add("s2.norm1_w", _t("encoder.norm1.ln.weight"))
         _add("s2.norm1_b", _t("encoder.norm1.ln.bias"))
 
-        dilations = [2, 4, 8][:n_blocks]
-        for i in range(n_blocks):
-            # dw_conv: PyTorch [C, 1, k] -> [k, C] so each tap j is contiguous across all C=384 channels!
-            dw_w = np.ascontiguousarray(np.transpose(_t(f"encoder.blocks.{i}.dw_conv.weight")[:, 0, :], (1, 0)))
-            dw_b = _t(f"encoder.blocks.{i}.dw_conv.bias")
-            # pw_conv: PyTorch [out_c, in_c, 1] -> [in_c, out_c] for H[L, C] @ pw_w[C, C] via sgemm!
-            pw_w = np.ascontiguousarray(np.transpose(_t(f"encoder.blocks.{i}.pw_conv.weight")[:, :, 0], (1, 0)))
-            pw_b = _t(f"encoder.blocks.{i}.pw_conv.bias")
-            _add(f"s2.blk{i}.dw_w", _tw(dw_w))
-            _add(f"s2.blk{i}.dw_b", dw_b)
-            _add(f"s2.blk{i}.pw_w", _tw(pw_w))
-            _add(f"s2.blk{i}.pw_b", pw_b)
-            _add(f"s2.blk{i}.norm_w", _t(f"encoder.blocks.{i}.norm.ln.weight"))
-            _add(f"s2.blk{i}.norm_b", _t(f"encoder.blocks.{i}.norm.ln.bias"))
+        dilations = [2, 4, 8][:n_blocks] if n_blocks <= 3 else [1 << (i + 1) for i in range(n_blocks)]
+        if n_blocks == 1 and "encoder.dw_conv.weight" in sd:
+            dw_w = np.ascontiguousarray(np.transpose(_t("encoder.dw_conv.weight")[:, 0, :], (1, 0)))
+            dw_b = _t("encoder.dw_conv.bias")
+            pw_w = np.ascontiguousarray(np.transpose(_t("encoder.pw_conv.weight")[:, :, 0], (1, 0)))
+            pw_b = _t("encoder.pw_conv.bias")
+            _add("s2.blk0.dw_w", _tw(dw_w))
+            _add("s2.blk0.dw_b", dw_b)
+            _add("s2.blk0.pw_w", _tw(pw_w))
+            _add("s2.blk0.pw_b", pw_b)
+            _add("s2.blk0.norm_w", _t("encoder.norm2.ln.weight"))
+            _add("s2.blk0.norm_b", _t("encoder.norm2.ln.bias"))
+        else:
+            for i in range(n_blocks):
+                # dw_conv: PyTorch [C, 1, k] -> [k, C] so each tap j is contiguous across all C=384 channels!
+                dw_w = np.ascontiguousarray(np.transpose(_t(f"encoder.blocks.{i}.dw_conv.weight")[:, 0, :], (1, 0)))
+                dw_b = _t(f"encoder.blocks.{i}.dw_conv.bias")
+                # pw_conv: PyTorch [out_c, in_c, 1] -> [in_c, out_c] for H[L, C] @ pw_w[C, C] via sgemm!
+                pw_w = np.ascontiguousarray(np.transpose(_t(f"encoder.blocks.{i}.pw_conv.weight")[:, :, 0], (1, 0)))
+                pw_b = _t(f"encoder.blocks.{i}.pw_conv.bias")
+                _add(f"s2.blk{i}.dw_w", _tw(dw_w))
+                _add(f"s2.blk{i}.dw_b", dw_b)
+                _add(f"s2.blk{i}.pw_w", _tw(pw_w))
+                _add(f"s2.blk{i}.pw_b", pw_b)
+                _add(f"s2.blk{i}.norm_w", _t(f"encoder.blocks.{i}.norm.ln.weight"))
+                _add(f"s2.blk{i}.norm_b", _t(f"encoder.blocks.{i}.norm.ln.bias"))
 
         _add("s2.attn_w", _t("encoder.attn_score.weight").reshape(-1))
         _add("s2.attn_b", _t("encoder.attn_score.bias").reshape(-1))

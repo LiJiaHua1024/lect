@@ -1,6 +1,7 @@
 ---
-license: apache-2.0
+license: other
 license_name: mit-or-apache-2.0
+license_link: https://github.com/LiJiaHua1024/lect/blob/main/LICENSE-MIT
 language:
 - multilingual
 tags:
@@ -13,7 +14,7 @@ tags:
 library_name: lect
 ---
 
-# `lect` Model Weights (`v0.4.0` / `lect_v04`)
+# `lect` Model Weights (`v0.5.0` / `lect_v05`)
 
 Fast, accurate, lightweight language identification — from formal prose to every dia**lect**, socio**lect**, and idio**lect** others neg**lect**.
 
@@ -23,8 +24,10 @@ Pretrained zero-copy `.lect` binary model bundles for the [`lect`](https://githu
 
 | File | Variant | Version | Size | SHA-256 | Description |
 | :--- | :--- | :--- | ---: | :--- | :--- |
-| `lect_v04.lect` | `default` | `v0.4.0` | 31.41 MB | `f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966` | Full two-stage orthogonal cascade (`Stage-1 1M×48 UINT4 HashLinear` + `Stage-2 160ch×3 FP16 KD Dual-Head ByteCNN`) |
-| `lect_v04_fast.lect` | `fast` | `v0.4.0` | 28.22 MB | `1379b74ad517df6504946655b47bd6485c9cbca2d827e3e42ed0d9150712c621` | Slim KD-distilled `1M×48 UINT4` Stage-1-only bundle (~3.8 µs short P50 in `v0.4.1+`, 26.0 MB RAM, beats 1.37 GB `lingua-high` solo) |
+| `lect_v05.lect` | `default` | `v0.5.0` | 31.41 MB | `10972a2f88e88028b185cf18412e164a3695885dbd11813b114f80f70ec1d0a7` | Full two-stage orthogonal cascade (`Stage-1 1M×48 UINT4 3-Way Exact-LSE KD HashLinear` + `Stage-2 160ch×3 FP16 Residual Specialist ByteCNN`) |
+| `lect_v05_fast.lect` | `fast` | `v0.5.0` | 28.22 MB | `efc3a1c8cbb615ec09fdad5d0ca3e3a0e0e0243f04200c32d579ae7cca44ebf2` | Slim `1M×48 UINT4` Stage-1-only bundle (~2.6–5.4 µs short P50, 28.2 MB RAM, 95.42% on `eld` 60L and 89.25% on `lingua` 75L solo) |
+| `lect_v04.lect` | legacy `default` | `v0.4.0` | 31.41 MB | `f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966` | Retained for `lect==0.4.x` backward compatibility |
+| `lect_v04_fast.lect` | legacy `fast` | `v0.4.0` | 28.22 MB | `1379b74ad517df6504946655b47bd6485c9cbca2d827e3e42ed0d9150712c621` | Retained for `lect==0.4.x` backward compatibility |
 | `lect_v03.lect` | legacy `default` | `v0.3.0` | 39.56 MB | `a8e5f07418fc3cd5b106580d127e50ea4bf1e70fc31d9e3592dbfc6c3b12cfb1` | Retained for `lect==0.3.0` backward compatibility |
 | `lect_v03_fast.lect` | legacy `fast` | `v0.3.0` | 33.24 MB | `0c84631a11e7006964a9a46b33b5836577c79362d773b1bed4b0959bb7cd82fa` | Retained for `lect==0.3.0` backward compatibility |
 | `lect_v02.lect` | legacy `default` | `v0.2.0` | 36.98 MB | `eade43c45caa96ca9c91429a66283aadfba2f3b2283b6b47f2182778a22c2a78` | Retained for `lect==0.2.0` backward compatibility |
@@ -43,33 +46,34 @@ import lect
 
 res = lect.detect("ni zai gan ma ne, deng wo yi xia")
 print(res.label, res.is_romanized, res.prob)
-# zho_Latn True 0.998
+# zho_Latn True 0.996
 ```
 
-`lect` automatically downloads and SHA-256 verifies `lect_v04.lect` on first use into `~/.cache/lect/`.
+`lect` automatically downloads and SHA-256 verifies `lect_v05.lect` on first use into `~/.cache/lect/`.
 
-## Architecture & Training Summary (`v0.4.0`)
+## Architecture & Training Summary (`v0.5.0`)
 
 - **Taxonomy**: 122 classes — 95 mainstream native language/script classes (separating `zho_Hans`/`zho_Hant`/`yue_Hant`, `srp_Cyrl`/`srp_Latn`, `ind_Latn`/`msa_Latn`, `nob_Latn`/`nno_Latn`), 25 informal keyboard romanizations (East/SE Asian, 14 South Asian, Middle Eastern & Cyrillic-to-Latin), plus `zxx_Zxxx` (non-language/code/SQL/CLI/JSON/domains/emails/plates/dates/gibberish) and `und_Zyyy`.
-- **Training Data (`scale_v5`)**: 8.46M source-disjoint samples drawn from high-purity HPLT 2.0 Cleaned, OPUS-100, and FineWeb-2, enriched with three rounds of LLM-curated data including 18,004 universal 1–3 word everyday vocabulary rows across 77 shared-script native languages, 6,000 targeted linguistic-gap rows (ASCII Ekavian `srp_Latn`, Maghrebi Darija Arabizi, contrastive `urd_Latn`/`hin_Latn`), and 2,602 audited dirty upstream crawl labels purged (+ 35,725 additional extreme crawl mislabels auto-denoised during distillation). 100% filtered against a frozen 15.9M-hash decontamination index covering all evaluation sources.
-- **Cross-Architecture Knowledge Distillation & Engineering**:
-  - **Stage-1 (`1M × 48` Block-16 AVX2+FMA Asymmetric `UINT4` HashLinear, 28.22 MB)**: Doubles bucket capacity (`512K → 1M`) while shrinking 5.0 MB to fit inside a 32 MB L3 cache. Paired with UTS #39 mixed-script homoglyph skeleton restoration, fullwidth/math-alnum normalization, zero-width stripping, and double-space antspeak collapse (`99.7%` homoglyph accuracy).
-  - **Stage-2 (`160ch × 3` Dilated `[2,4,8]` LayerNorm Dual-Head ByteCNN, 3.17 MB FP16 on disk)**: Distilled via Top-8 soft logits (`T=1.5`) from a 278M cross-architecture ensemble teacher (`0.65×1M-HashLinear + 0.35×xlm-roberta-base`, Dev `93.09%`), trained with Unicode-aware online dynamic 1–4 word-boundary cropping and weight EMA (`0.999`). Total default bundle shrinks **`39.56 MB → 31.41 MB` (`-8.15 MB`)**.
+- **Training Data (`scale_v6`)**: 8.89M document-disjoint training rows (`val_select = 100,790`, `val_cal = 100,974` split cleanly so model selection and temperature/cascade calibration never share validation data) drawn from HPLT 2.0 Cleaned, OPUS-100, and FineWeb-2, augmented with targeted LLM-curated datasets covering noisy web prose, short chat, Title Case titles, food ingredient lists, colloquial Arabic dialects, Levantine/Maghrebi Arabizi, Indic romanization, and close cousin pairs. Additionally enriched with 4.4M teacher-gated, script-verified, decontaminated 1-word and 2-word phrases mined from `scale_v6` (`teacher_gold_prob >= 0.65`, purges 566k noisy crawl rows). 100% filtered against DecontamIndex v2 (exact, 6–11 char short exact, space-folded romanization, and 30-char shingle hashes).
+- **3-Way Exact-LSE Knowledge Distillation & Residual Specialist Training**:
+  - **Teacher Ensemble**: 3-way cross-architecture ensemble combining `HashLinear + xlm-roberta-base + cis-lmu/glot500-base`, cached with Top-16 logits plus exact full-vocabulary `logsumexp` at `T=1.0` and `T=1.5` so tail probability mass across the remaining 106 classes is preserved without truncation distortion.
+  - **Stage-1 (`1M × 48` Block-16 Asymmetric `UINT4` HashLinear, 28.22 MB)**: Jointly trained on `scale_v6` Exact-LSE KD, 4.4M clean 1-word/2-word soft posteriors, online Title Case / ALL-CAPS jitter, and targeted domain data. Unchanged 28.22 MB footprint.
+  - **Stage-2 (`160ch × 3` Dilated `[2,4,8]` LayerNorm Dual-Head ByteCNN, 3.17 MB FP16 on disk)**: Residual specialist fine-tuned on Stage-1-routed samples, 1.2M clean short phrases with real UTF-8 case variation, and online bit-exact multi-language antspeak augmentation (`val_cal ECE = 0.0045`). Unchanged 31.41 MB default bundle size.
 - **Evaluation (`LectBench-Full v0.2`, 69,605 samples)**:
-  - T1 Formal Shared-54: **98.9% F1 / 98.7% Acc** (All-covered F1: **95.9%**)
-  - T2 Web Shared-54: **91.3% F1 / 92.4% Acc** (beats `eldc` by +1.0 pp F1)
-  - T3 Short Shared-54: **94.7% F1 / 94.0% Acc** (`1–10 chars`: **81.0%**, `11–25 chars`: **92.4%**, `ECE = 0.018`, `fast ECE = 0.016`)
-  - T4 Informal Romanization: **61.6% Macro-F1 / 66.3% Acc** (covered 25 classes: **88.8% F1 / 87.4% Acc**; Arabizi chat **100.0%**, real Arabizi **82.7%** beating 745 MB `glotlid_v4`, spaced pinyin **98.6%**, compact pinyin **97.5%**, romaji **95.0%**, Korean Latin **94.0%**, Russian Latin **90.0%**)
-  - T5 Orthography & Close Varieties: **92.0% Strict Acc** (`homoglyphs`: **99.7%**, `no_diacritics`: **97.5%**, `leetspeak`: **97.2%**, `antspeak`: **85.8%**, `cousin_joint`: **98.5%**)
-  - T6 Loanwords & Code-Switching: **92.8% All Acc** (`LinCE Spa-Eng`: **97.9%**, `LinCE Hin-Eng`: **88.7%**, `long_matrix`: **97.5%**, `short_hard_loanwords`: **89.2%**)
-  - T7 Noise Abstention: **pAUC@10% = 0.968**, **Rec@2% FPR = 97.1%**, **Rec@5% FPR = 97.5%**, default operating point **98.0% recall @ 7.3% FPR**, code snippet abstention **97.5%**
-  - T8 Caller-Prior Routing: **89.0%** (`Macro-F1 84.8%`)
-  - Single-thread CPU runtime (`v0.4.1+`, zero PyTorch/ONNX, Ryzen 5 5600X AVX2): **31.4 MB net RAM**, **16.3 ms cold load** (includes INT8 panel packing), **5.8 µs short P50 (~260 µs P95)**, **18.3 µs long P50** (`fast`: 26.0 MB RAM, **3.8 µs short / 11.6 µs long P50**). Multi-core `detect_batch()` reaches **1.87M lines/s** (`fast` short) / **118k lines/s** (`auto` short).
+  - T1 Formal Shared-54: **98.9% F1 / 98.8% Acc** (All-covered F1: **95.8%**)
+  - T2 Web Shared-54: **93.6% F1 / 93.4% Acc** (`+2.3 pp F1` over `v0.4`, `+3.2 pp F1` over `eldc`)
+  - T3 Short Shared-54: **95.2% F1 / 94.6% Acc** (`1–10 chars`: **83.1%** beating `eldc`'s 82.0%, `11–25 chars`: **93.5%**, `ECE = 0.017`)
+  - T4 Informal Romanization: **63.1% All Macro-F1 / 67.7% All Acc** (covered 25 classes: **91.1% F1 / 89.3% Acc**; compact pinyin **100.0%**, romaji **100.0%**, spaced pinyin **98.6%**, Korean Latin **98.0%**, Russian Latin **96.0%**, real Indic Latin **91.8%**, real Arabizi **86.7%** vs `glotlid_v4`'s 81.0%)
+  - T5 Orthography & Close Varieties: **92.4% Strict Acc** (`homoglyphs`: **99.7%**, `leetspeak`: **98.5%**, `no_diacritics`: **97.5%**, `cousin_single`: **85.8%**, `cousin_joint`: **98.2%**, `antspeak`: **80.5%**)
+  - T6 Loanwords & Code-Switching: **92.0% All Acc** (`LinCE Spa-Eng`: **98.6%**, `LinCE Hin-Eng`: **84.1%**, `long_matrix`: **100.0%**, `short_hard_loanwords`: **93.8%**)
+  - T7 Noise Abstention: **Full AUROC = 0.997**, **pAUC@10% = 0.978**, **Rec@1% FPR = 96.8%**, **Rec@2% FPR = 97.5%**, **Rec@5% FPR = 98.0%**, default operating point **98.0% recall @ 4.8% FPR** (down from 7.3% FPR in `v0.4`)
+  - T8 Caller-Prior Routing: **90.4%** (both `fast` and `auto`)
+  - Single-thread CPU runtime (`v0.5.0`, Ryzen 5 5600X AVX2): **34.3 MB post-warmup net RAM** (28.2 MB `fast`), **14.8 ms cold load**, direct P50 **4.9 µs short / 6.3 µs long** (`auto`, ~290–335 µs short P95 when Stage-2 triggers; ~31 µs on 1 MB docs via `O(1)` sampling), **2.6 µs short / 6.6 µs long** (`fast`). Multi-core `detect_batch()` reaches **1.66M lines/s** (`fast` short) / **183k lines/s** (`auto` short).
   - Interactive browser demo (WebAssembly): [Hugging Face Spaces](https://huggingface.co/spaces/LiJiaHua1024/lect).
 - **Untouched Blind Third-Party Verification (463,864 samples)**:
-  - `lingua` Official 75-Lang (225,000 rows): **86.97%** (`97.12% / 88.99% / 74.79%`) — 3-for-3 sweep over 1,370 MB `lingua-high` (`86.42%`); `28.2 MB fast` hits **86.50%** solo.
-  - `papluca` HF #1 LID (10,000 rows): **99.57%** (`20L`) / **99.50%** (`122L` open-set, surpassing 745 MB `glotlid_v4` `99.48%`).
-  - `eld` Official 5-Suite (228,864 rows): **94.27%** (`60L`: `tweets 99.67%`, `big-test 99.55%`, `sentences 99.35%`, `word-pairs 92.94%`, `single-words 79.83%`) / **93.02%** (`122L`).
+  - `lingua` Official 75-Lang (225,000 rows, official macro-75): **89.27%** (`75L`: `97.21% / 90.97% / 79.61%`, `+2.85 pp` over 1,370 MB `lingua-high` `86.42%` and `+5.35 pp` on single words) / **88.59%** (`122L` open-set); `28.2 MB fast` hits **89.25%** (`75L`) / **88.63%** (`122L`).
+  - `papluca` HF #1 LID (10,000 rows): **99.57%** (`20L`) / **99.52%** (`122L` open-set, surpassing 745 MB `glotlid_v4` `99.48%`).
+  - `eld` Official 5-Suite (228,864 rows): **95.45%** (`60L`: `tweets 99.72%`, `big-test 99.57%`, `sentences 99.34%`, `word-pairs 94.69%`, `single-words 83.91%`, surpassing `eldc v3` `94.69%` and `82.01%` single-words on its own benchmark) / **94.47%** (`122L`); `28.2 MB fast` hits **95.42%** (`60L`, `83.92%` single-words).
 
 ## License
 

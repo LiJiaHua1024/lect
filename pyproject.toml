@@ -1,6 +1,6 @@
 [project]
 name = "lect"
-version = "0.4.3"
+version = "0.5.0"
 description = "Fast, accurate, lightweight language identification across every dialect, sociolect, and idiolect."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -56,7 +56,8 @@ bench = [
     "zstandard>=0.23; python_version >= '3.11'",
 ]
 train = [
-    "indic-transliteration>=2.3.100; python_version >= '3.11'",
+    "indic-transliteration>=2.3.100,<2.4; python_version >= '3.11'",
+    "protobuf>=4.25; python_version >= '3.11'",
     "pykakasi>=2.3.0; python_version >= '3.11'",
     "pypinyin>=0.55.0; python_version >= '3.11'",
     "safetensors>=0.5.0; python_version >= '3.11'",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from lect._core import Candidate, Detection
+from lect._core import Candidate, Detection, Segment
 
 Mode = Literal["auto", "fast", "accurate", "stage2"]
 
@@ -150,5 +150,6 @@ __all__ = [
     "Candidate",
     "Detection",
     "Mode",
+    "Segment",
     "split_label",
 ]

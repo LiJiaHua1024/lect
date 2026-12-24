@@ -6,8 +6,8 @@ Security fixes are applied to the latest minor release on the `main` branch.
 
 | Version | Supported |
 | :--- | :--- |
-| `0.4.x` | Yes |
-| `< 0.4.0` | No |
+| `0.5.x` | Yes |
+| `< 0.5.0` | No |
 
 ## Runtime Privacy & Network Behavior
 
@@ -26,13 +26,13 @@ For environments that disallow runtime network access or ambient cache usage:
 from lect import Detector
 
 det = Detector(
-    "/opt/models/lect_v04.lect",
+    "/opt/models/lect_v05.lect",
     auto_download=False,
-    expected_sha256="f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966",
+    expected_sha256="10972a2f88e88028b185cf18412e164a3695885dbd11813b114f80f70ec1d0a7",
 )
 ```
 
-`resolve_model_path()` does not inspect the current working directory (`./models/`). Auto-discovered cached bundles are verified against the pinned SHA-256 digest and byte size before loading.
+`resolve_model_path()` does not inspect the current working directory (`./models/`). `Detector` verifies `expected_sha256` (and pinned official bundle digests) over the exact same file handle / memory mapping used to load the weights inside Rust (`Detector::from_file_verified`), eliminating check-then-load TOCTOU races.
 
 ## Build Provenance & Native Loader Guarantees
 

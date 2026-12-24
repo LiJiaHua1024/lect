@@ -1,4 +1,5 @@
-//! High-throughput AVX2 `VPMADDUBSW + VPMADDWD` INT8 GEMM & GEMV microkernels.
+//! High-throughput AVX2 (`VPMADDUBSW`), ARM64 NEON (`SDOT` / `vmull_s8`), and WebAssembly
+//! `simd128` (`i32x4_dot_i16x8`) INT8 GEMM & GEMV microkernels.
 //!
 //! Uses mathematically saturation-free `u7 [0, 127]` activations × symmetric per-channel
 //! `i8 [-127, 127]` weights (`2 * 127 * 127 = 32,258 <= 32,767`, zero `i16` saturation ever).
@@ -6,10 +7,18 @@
 //! shrinking Stage-2 working weights by 4× so they stay resident in L1/L2 cache.
 
 #![cfg_attr(
-    not(any(target_arch = "x86", target_arch = "x86_64")),
+    not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
     allow(dead_code, unused_variables, unused_imports)
 )]
 
+#[cfg(target_arch = "aarch64")]
+use crate::simd::has_aarch64_dotprod;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::simd::has_avx2_fma;
 
 /// Packed symmetric per-output-channel INT8 matrix for `[M, K] × [K, N] -> [M, N]`.
@@ -226,10 +235,63 @@ pub unsafe fn gemm_u7_i8_strided(
         }
         return;
     }
-    unreachable!("PackedI8Matrix is only created when has_avx2_fma() is true");
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_aarch64_dotprod() {
+            unsafe {
+                neon_qgemm::gemm_u7_i8_neon_sdot(
+                    m,
+                    a_q,
+                    a_stride,
+                    a_min,
+                    a_scale,
+                    a_meta_stride,
+                    b,
+                    c_out,
+                    c_stride,
+                );
+            }
+        } else {
+            unsafe {
+                neon_qgemm::gemm_u7_i8_neon_asimd(
+                    m,
+                    a_q,
+                    a_stride,
+                    a_min,
+                    a_scale,
+                    a_meta_stride,
+                    b,
+                    c_out,
+                    c_stride,
+                );
+            }
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe {
+            wasm_qgemm::gemm_u7_i8_wasm(
+                m,
+                a_q,
+                a_stride,
+                a_min,
+                a_scale,
+                a_meta_stride,
+                b,
+                c_out,
+                c_stride,
+            );
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        unreachable!("PackedI8Matrix is only created when has_fast_qgemm() is true");
+    }
 }
 
-/// Single-row AVX2 INT8 GEMV: `out[n] = (dot(x, W[:, n]) + bias[n]) * out_scale`.
+/// Single-row INT8 GEMV: `out[n] = (dot(x, W[:, n]) + bias[n]) * out_scale`.
 #[inline]
 pub fn gemv_u7_i8_bias_scale(
     x: &[f32],
@@ -249,7 +311,30 @@ pub fn gemv_u7_i8_bias_scale(
         }
         return;
     }
-    unreachable!("PackedI8Matrix is only created when has_avx2_fma() is true");
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_aarch64_dotprod() {
+            unsafe {
+                neon_qgemm::gemv_u7_i8_neon_sdot(x, b, bias, out, out_scale, q_scratch);
+            }
+        } else {
+            unsafe {
+                neon_qgemm::gemv_u7_i8_neon_asimd(x, b, bias, out, out_scale, q_scratch);
+            }
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe {
+            wasm_qgemm::gemv_u7_i8_wasm(x, b, bias, out, out_scale, q_scratch);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        unreachable!("PackedI8Matrix is only created when has_fast_qgemm() is true");
+    }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -312,7 +397,7 @@ mod avx2_qgemm {
             }
 
             let span = hi - lo;
-            if span <= 1e-8 {
+            if span <= 1e-8 || !span.is_finite() {
                 std::ptr::write_bytes(pq, 0, k_pad);
                 return (lo, 0.0);
             }
@@ -660,6 +745,474 @@ mod avx2_qgemm {
                     }
                 }
                 nb += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_qgemm {
+    use std::arch::aarch64::*;
+
+    use super::PackedI8Matrix;
+
+    #[inline]
+    unsafe fn quantize_one_row_u7_neon(
+        px: *const f32,
+        k_orig: usize,
+        k_pad: usize,
+        pq: *mut u8,
+    ) -> (f32, f32) {
+        unsafe {
+            let mut vmin = vdupq_n_f32(f32::INFINITY);
+            let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
+            let mut k = 0usize;
+            while k + 4 <= k_orig {
+                let v = vld1q_f32(px.add(k));
+                vmin = vminq_f32(vmin, v);
+                vmax = vmaxq_f32(vmax, v);
+                k += 4;
+            }
+            let mut lo = vminvq_f32(vmin);
+            let mut hi = vmaxvq_f32(vmax);
+            while k < k_orig {
+                let v = *px.add(k);
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+                k += 1;
+            }
+            let span = hi - lo;
+            if span <= 1e-8 || !span.is_finite() {
+                std::ptr::write_bytes(pq, 0, k_pad);
+                return (lo, 0.0);
+            }
+            let sc = span / 127.0;
+            let inv = 127.0 / span;
+            let vlo = vdupq_n_f32(lo);
+            let vzero = vdupq_n_s32(0);
+            let v127 = vdupq_n_s32(127);
+            k = 0;
+            while k + 16 <= k_orig {
+                let i0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vsubq_f32(vld1q_f32(px.add(k)), vlo), inv)), vzero), v127);
+                let i1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vsubq_f32(vld1q_f32(px.add(k + 4)), vlo), inv)), vzero), v127);
+                let i2 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vsubq_f32(vld1q_f32(px.add(k + 8)), vlo), inv)), vzero), v127);
+                let i3 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vsubq_f32(vld1q_f32(px.add(k + 12)), vlo), inv)), vzero), v127);
+                let p01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+                let p23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+                vst1q_u8(pq.add(k), vcombine_u8(vqmovun_s16(p01), vqmovun_s16(p23)));
+                k += 16;
+            }
+            while k < k_orig {
+                *pq.add(k) = ((*px.add(k) - lo) * inv).round().clamp(0.0, 127.0) as u8;
+                k += 1;
+            }
+            while k < k_pad {
+                *pq.add(k) = 0;
+                k += 1;
+            }
+            (lo, sc)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_panel16_neon(
+        acc: [int32x4_t; 4],
+        am: f32,
+        asc: f32,
+        psw: *const f32,
+        pcs: *const f32,
+        out: *mut f32,
+        n0: usize,
+        n_orig: usize,
+    ) {
+        unsafe {
+            let vmin = vdupq_n_f32(am);
+            let vsa = vdupq_n_f32(asc);
+            if n0 + 16 <= n_orig {
+                for j in 0..4usize {
+                    let off = n0 + j * 4;
+                    let sw = vmulq_f32(vsa, vld1q_f32(psw.add(off)));
+                    let base = vmulq_f32(vmin, vld1q_f32(pcs.add(off)));
+                    vst1q_f32(out.add(off), vfmaq_f32(base, vcvtq_f32_s32(acc[j]), sw));
+                }
+            } else {
+                let mut tmp = [0.0f32; 16];
+                for j in 0..4usize {
+                    let off = n0 + j * 4;
+                    let sw = vmulq_f32(vsa, vld1q_f32(psw.add(off)));
+                    let base = vmulq_f32(vmin, vld1q_f32(pcs.add(off)));
+                    vst1q_f32(tmp.as_mut_ptr().add(j * 4), vfmaq_f32(base, vcvtq_f32_s32(acc[j]), sw));
+                }
+                let rem = n_orig - n0;
+                std::ptr::copy_nonoverlapping(tmp.as_ptr(), out.add(n0), rem);
+            }
+        }
+    }
+
+    /// Stable inline-assembly wrapper for ARMv8.2+ `SDOT` (avoids unstable `stdarch_neon_dotprod`).
+    #[inline]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn sdot_s32_s8(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        unsafe {
+            std::arch::asm!(
+                "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+                acc = inout(vreg) acc,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(pure, nomem, nostack),
+            );
+        }
+        acc
+    }
+
+    /// ARM64 `SDOT` (`sdot v.4s, v.16b, v.16b`) 2×16 register-blocked GEMM using the exact `16N×4K` packed tiles.
+    /// Since `u7` activations are in `[0, 127]`, they reinterpret identically as signed `i8`!
+    #[target_feature(enable = "dotprod")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_u7_i8_neon_sdot(
+        m: usize,
+        a_q: *const u8,
+        a_stride: usize,
+        a_min: *const f32,
+        a_scale: *const f32,
+        a_meta_stride: usize,
+        b: &PackedI8Matrix,
+        c_out: *mut f32,
+        c_stride: usize,
+    ) {
+        unsafe {
+            let k_blocks = b.k_pad / 4;
+            let n_panels = b.n_pad / 16;
+            let n_orig = b.n_orig;
+            let pb = b.data.as_ptr();
+            let psw = b.scale_w.as_ptr();
+            let pcs = b.col_sum_w.as_ptr();
+
+            for nb in 0..n_panels {
+                let n0 = nb * 16;
+                let panel = pb.add(nb * k_blocks * 64);
+                let mut row = 0usize;
+                while row + 2 <= m {
+                    let ar0 = a_q.add(row * a_stride);
+                    let ar1 = a_q.add((row + 1) * a_stride);
+                    let mut c0 = [vdupq_n_s32(0); 4];
+                    let mut c1 = [vdupq_n_s32(0); 4];
+                    for kb in 0..k_blocks {
+                        let a0 = vreinterpretq_s8_u32(vdupq_n_u32(std::ptr::read_unaligned(ar0.add(kb * 4) as *const u32)));
+                        let a1 = vreinterpretq_s8_u32(vdupq_n_u32(std::ptr::read_unaligned(ar1.add(kb * 4) as *const u32)));
+                        let bp = panel.add(kb * 64);
+                        for j in 0..4usize {
+                            let bv = vld1q_s8(bp.add(j * 16));
+                            c0[j] = sdot_s32_s8(c0[j], a0, bv);
+                            c1[j] = sdot_s32_s8(c1[j], a1, bv);
+                        }
+                    }
+                    let m0 = row * a_meta_stride;
+                    let m1 = (row + 1) * a_meta_stride;
+                    store_panel16_neon(c0, *a_min.add(m0), *a_scale.add(m0), psw, pcs, c_out.add(row * c_stride), n0, n_orig);
+                    store_panel16_neon(c1, *a_min.add(m1), *a_scale.add(m1), psw, pcs, c_out.add((row + 1) * c_stride), n0, n_orig);
+                    row += 2;
+                }
+                if row < m {
+                    let ar0 = a_q.add(row * a_stride);
+                    let mut c0 = [vdupq_n_s32(0); 4];
+                    for kb in 0..k_blocks {
+                        let a0 = vreinterpretq_s8_u32(vdupq_n_u32(std::ptr::read_unaligned(ar0.add(kb * 4) as *const u32)));
+                        let bp = panel.add(kb * 64);
+                        for j in 0..4usize {
+                            c0[j] = sdot_s32_s8(c0[j], a0, vld1q_s8(bp.add(j * 16)));
+                        }
+                    }
+                    let m0 = row * a_meta_stride;
+                    store_panel16_neon(c0, *a_min.add(m0), *a_scale.add(m0), psw, pcs, c_out.add(row * c_stride), n0, n_orig);
+                }
+            }
+        }
+    }
+
+    /// Portable ARMv8.0 NEON (`asimd`-only, no `dotprod` required) `u7×i8` GEMM fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_u7_i8_neon_asimd(
+        m: usize,
+        a_q: *const u8,
+        a_stride: usize,
+        a_min: *const f32,
+        a_scale: *const f32,
+        a_meta_stride: usize,
+        b: &PackedI8Matrix,
+        c_out: *mut f32,
+        c_stride: usize,
+    ) {
+        unsafe {
+            let k_blocks = b.k_pad / 4;
+            let n_panels = b.n_pad / 16;
+            let n_orig = b.n_orig;
+            let pb = b.data.as_ptr();
+            let psw = b.scale_w.as_ptr();
+            let pcs = b.col_sum_w.as_ptr();
+
+            for nb in 0..n_panels {
+                let n0 = nb * 16;
+                let panel = pb.add(nb * k_blocks * 64);
+                for row in 0..m {
+                    let ar = a_q.add(row * a_stride);
+                    let mut acc = [vdupq_n_s32(0); 4];
+                    for kb in 0..k_blocks {
+                        let av = vreinterpretq_s8_u32(vdupq_n_u32(std::ptr::read_unaligned(ar.add(kb * 4) as *const u32)));
+                        let a_lo = vget_low_s8(av);
+                        let bp = panel.add(kb * 64);
+                        for j in 0..4usize {
+                            let bv = vld1q_s8(bp.add(j * 16));
+                            let p01 = vpaddlq_s16(vmull_s8(a_lo, vget_low_s8(bv)));
+                            let p23 = vpaddlq_s16(vmull_s8(a_lo, vget_high_s8(bv)));
+                            acc[j] = vaddq_s32(acc[j], vpaddq_s32(p01, p23));
+                        }
+                    }
+                    let mi = row * a_meta_stride;
+                    store_panel16_neon(acc, *a_min.add(mi), *a_scale.add(mi), psw, pcs, c_out.add(row * c_stride), n0, n_orig);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn gemv_u7_i8_neon_sdot(
+        x: &[f32],
+        b: &PackedI8Matrix,
+        bias: &[f32],
+        out: &mut [f32],
+        out_scale: f32,
+        q_scratch: &mut Vec<u8>,
+    ) {
+        unsafe {
+            q_scratch.resize(b.k_pad, 0u8);
+            let (a_min, a_scale) = quantize_one_row_u7_neon(x.as_ptr(), b.k_orig, b.k_pad, q_scratch.as_mut_ptr());
+            gemm_u7_i8_neon_sdot(
+                1,
+                q_scratch.as_ptr(),
+                b.k_pad,
+                &a_min,
+                &a_scale,
+                0,
+                b,
+                out.as_mut_ptr(),
+                b.n_orig,
+            );
+            for (o, &bi) in out.iter_mut().zip(bias.iter()) {
+                *o = (*o + bi) * out_scale;
+            }
+        }
+    }
+
+    pub unsafe fn gemv_u7_i8_neon_asimd(
+        x: &[f32],
+        b: &PackedI8Matrix,
+        bias: &[f32],
+        out: &mut [f32],
+        out_scale: f32,
+        q_scratch: &mut Vec<u8>,
+    ) {
+        unsafe {
+            q_scratch.resize(b.k_pad, 0u8);
+            let (a_min, a_scale) = quantize_one_row_u7_neon(x.as_ptr(), b.k_orig, b.k_pad, q_scratch.as_mut_ptr());
+            gemm_u7_i8_neon_asimd(
+                1,
+                q_scratch.as_ptr(),
+                b.k_pad,
+                &a_min,
+                &a_scale,
+                0,
+                b,
+                out.as_mut_ptr(),
+                b.n_orig,
+            );
+            for (o, &bi) in out.iter_mut().zip(bias.iter()) {
+                *o = (*o + bi) * out_scale;
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_qgemm {
+    use std::arch::wasm32::*;
+
+    use super::PackedI8Matrix;
+
+    #[inline]
+    unsafe fn quantize_one_row_u7_wasm(
+        px: *const f32,
+        k_orig: usize,
+        k_pad: usize,
+        pq: *mut u8,
+    ) -> (f32, f32) {
+        unsafe {
+            let mut vmin = f32x4_splat(f32::INFINITY);
+            let mut vmax = f32x4_splat(f32::NEG_INFINITY);
+            let mut k = 0usize;
+            while k + 4 <= k_orig {
+                let v = v128_load(px.add(k) as *const v128);
+                vmin = f32x4_min(vmin, v);
+                vmax = f32x4_max(vmax, v);
+                k += 4;
+            }
+            let mut lo = f32x4_extract_lane::<0>(vmin)
+                .min(f32x4_extract_lane::<1>(vmin))
+                .min(f32x4_extract_lane::<2>(vmin))
+                .min(f32x4_extract_lane::<3>(vmin));
+            let mut hi = f32x4_extract_lane::<0>(vmax)
+                .max(f32x4_extract_lane::<1>(vmax))
+                .max(f32x4_extract_lane::<2>(vmax))
+                .max(f32x4_extract_lane::<3>(vmax));
+            while k < k_orig {
+                let v = *px.add(k);
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+                k += 1;
+            }
+            let span = hi - lo;
+            if span <= 1e-8 || !span.is_finite() {
+                std::ptr::write_bytes(pq, 0, k_pad);
+                return (lo, 0.0);
+            }
+            let sc = span / 127.0;
+            let inv = 127.0 / span;
+            let vlo = f32x4_splat(lo);
+            let vinv = f32x4_splat(inv);
+            let vzero = i32x4_splat(0);
+            let v127 = i32x4_splat(127);
+            k = 0;
+            while k + 16 <= k_orig {
+                let i0 = i32x4_min(i32x4_max(i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(f32x4_sub(v128_load(px.add(k) as *const v128), vlo), vinv))), vzero), v127);
+                let i1 = i32x4_min(i32x4_max(i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(f32x4_sub(v128_load(px.add(k + 4) as *const v128), vlo), vinv))), vzero), v127);
+                let i2 = i32x4_min(i32x4_max(i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(f32x4_sub(v128_load(px.add(k + 8) as *const v128), vlo), vinv))), vzero), v127);
+                let i3 = i32x4_min(i32x4_max(i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(f32x4_sub(v128_load(px.add(k + 12) as *const v128), vlo), vinv))), vzero), v127);
+                let p01 = i16x8_narrow_i32x4(i0, i1);
+                let p23 = i16x8_narrow_i32x4(i2, i3);
+                v128_store(pq.add(k) as *mut v128, u8x16_narrow_i16x8(p01, p23));
+                k += 16;
+            }
+            while k < k_orig {
+                *pq.add(k) = ((*px.add(k) - lo) * inv).round().clamp(0.0, 127.0) as u8;
+                k += 1;
+            }
+            while k < k_pad {
+                *pq.add(k) = 0;
+                k += 1;
+            }
+            (lo, sc)
+        }
+    }
+
+    /// WASM `simd128` `i32x4_dot_i16x8` GEMM with shuffle-free inner K-loop!
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_u7_i8_wasm(
+        m: usize,
+        a_q: *const u8,
+        a_stride: usize,
+        a_min: *const f32,
+        a_scale: *const f32,
+        a_meta_stride: usize,
+        b: &PackedI8Matrix,
+        c_out: *mut f32,
+        c_stride: usize,
+    ) {
+        unsafe {
+            let k_blocks = b.k_pad / 4;
+            let n_panels = b.n_pad / 16;
+            let n_orig = b.n_orig;
+            let pb = b.data.as_ptr();
+            let psw = b.scale_w.as_ptr();
+            let pcs = b.col_sum_w.as_ptr();
+
+            for nb in 0..n_panels {
+                let n0 = nb * 16;
+                let panel = pb.add(nb * k_blocks * 64);
+                for row in 0..m {
+                    let ar = a_q.add(row * a_stride);
+                    let mut lo = [i32x4_splat(0); 4];
+                    let mut hi = [i32x4_splat(0); 4];
+                    for kb in 0..k_blocks {
+                        let a_word = std::ptr::read_unaligned(ar.add(kb * 4) as *const u32);
+                        let va_i16 = u16x8_extend_low_u8x16(u32x4_splat(a_word));
+                        let bp = panel.add(kb * 64);
+                        for j in 0..4usize {
+                            let vb = v128_load(bp.add(j * 16) as *const v128);
+                            lo[j] = i32x4_add(lo[j], i32x4_dot_i16x8(va_i16, i16x8_extend_low_i8x16(vb)));
+                            hi[j] = i32x4_add(hi[j], i32x4_dot_i16x8(va_i16, i16x8_extend_high_i8x16(vb)));
+                        }
+                    }
+                    let mi = row * a_meta_stride;
+                    let vmin = f32x4_splat(*a_min.add(mi));
+                    let vsa = f32x4_splat(*a_scale.add(mi));
+                    let out = c_out.add(row * c_stride);
+                    if n0 + 16 <= n_orig {
+                        for j in 0..4usize {
+                            let even = i32x4_shuffle::<0, 2, 4, 6>(lo[j], hi[j]);
+                            let odd = i32x4_shuffle::<1, 3, 5, 7>(lo[j], hi[j]);
+                            let sum_i32 = i32x4_add(even, odd);
+                            let off = n0 + j * 4;
+                            let sw = f32x4_mul(vsa, v128_load(psw.add(off) as *const v128));
+                            let base = f32x4_mul(vmin, v128_load(pcs.add(off) as *const v128));
+                            v128_store(
+                                out.add(off) as *mut v128,
+                                f32x4_add(base, f32x4_mul(f32x4_convert_i32x4(sum_i32), sw)),
+                            );
+                        }
+                    } else {
+                        let mut tmp = [0.0f32; 16];
+                        for j in 0..4usize {
+                            let even = i32x4_shuffle::<0, 2, 4, 6>(lo[j], hi[j]);
+                            let odd = i32x4_shuffle::<1, 3, 5, 7>(lo[j], hi[j]);
+                            let sum_i32 = i32x4_add(even, odd);
+                            let off = n0 + j * 4;
+                            let sw = f32x4_mul(vsa, v128_load(psw.add(off) as *const v128));
+                            let base = f32x4_mul(vmin, v128_load(pcs.add(off) as *const v128));
+                            v128_store(
+                                tmp.as_mut_ptr().add(j * 4) as *mut v128,
+                                f32x4_add(base, f32x4_mul(f32x4_convert_i32x4(sum_i32), sw)),
+                            );
+                        }
+                        let rem = n_orig - n0;
+                        std::ptr::copy_nonoverlapping(tmp.as_ptr(), out.add(n0), rem);
+                    }
+                }
+            }
+        }
+    }
+
+    pub unsafe fn gemv_u7_i8_wasm(
+        x: &[f32],
+        b: &PackedI8Matrix,
+        bias: &[f32],
+        out: &mut [f32],
+        out_scale: f32,
+        q_scratch: &mut Vec<u8>,
+    ) {
+        unsafe {
+            q_scratch.resize(b.k_pad, 0u8);
+            let (a_min, a_scale) = quantize_one_row_u7_wasm(x.as_ptr(), b.k_orig, b.k_pad, q_scratch.as_mut_ptr());
+            gemm_u7_i8_wasm(
+                1,
+                q_scratch.as_ptr(),
+                b.k_pad,
+                &a_min,
+                &a_scale,
+                0,
+                b,
+                out.as_mut_ptr(),
+                b.n_orig,
+            );
+            for (o, &bi) in out.iter_mut().zip(bias.iter()) {
+                *o = (*o + bi) * out_scale;
             }
         }
     }

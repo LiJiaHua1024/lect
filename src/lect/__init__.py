@@ -8,12 +8,13 @@ from lect.detector import (
     default_detector,
     detect,
     detect_batch,
+    detect_segments,
     detect_top_k,
     resolve_model_path,
     supported_labels,
 )
 from lect.download import ModelVariant, cache_dir, download_model
-from lect.types import Candidate, Detection, Mode
+from lect.types import Candidate, Detection, Mode, Segment
 
 __all__ = [
     "Candidate",
@@ -21,11 +22,13 @@ __all__ = [
     "Detector",
     "Mode",
     "ModelVariant",
+    "Segment",
     "__version__",
     "cache_dir",
     "default_detector",
     "detect",
     "detect_batch",
+    "detect_segments",
     "detect_top_k",
     "download_model",
     "resolve_model_path",

@@ -4,23 +4,25 @@
 //!
 //! - **Stage-1 (`HashLinear UINT4`, 28.2 MB)**: a 4-bit quantized `1M x 48` hashed n-gram linear
 //!   model with UTS #39 mixed-script homoglyph skeleton restoration and 50-dim Unicode structural
-//!   features. About 72.5% of clean prose exits directly here.
+//!   features. Over 90% of clean formal prose exits directly here.
 //! - **Stage-2 (`FP16 ByteCNN`, 3.17 MB on disk)**: a 3-block dilated depthwise-separable UTF-8
 //!   byte 1D-CNN with a binary noise head, triggered only on short, ambiguous, or noisy inputs.
 //!
-//! On x86-64 CPUs with AVX2+FMA+F16C, `lect` dispatches to register-pinned 4-bit and
-//! saturation-free `u7 x i8` `VPMADDUBSW` microkernels at runtime; ARM64 and non-AVX2 CPUs
-//! fall back transparently to portable FP32 `matrixmultiply::sgemm`.
+//! Runtime SIMD dispatch accelerates both stages across x86-64 (AVX2+FMA+F16C + saturation-free
+//! `u7 x i8` `VPMADDUBSW` microkernels), ARM64 (NEON + dotprod `sdot` INT8 microkernels), and
+//! WebAssembly (`simd128` 4-bit/INT8 kernels), with a portable FP32 `matrixmultiply::sgemm`
+//! fallback elsewhere.
 //!
 //! # Quickstart
 //!
 //! Download the SHA-256 verified `.lect` model bundle once (see [`DEFAULT_BUNDLE_HF_URL`] or
-//! [`DEFAULT_BUNDLE_GITHUB_URL`]), then load it with zero-copy `mmap`:
+//! [`DEFAULT_BUNDLE_GITHUB_URL`]), then load it with zero-copy `mmap` (or single-handle verified
+//! loading via [`Detector::from_file_verified`]):
 //!
 //! ```no_run
 //! use lect::{DetectOptions, Detector, Mode};
 //!
-//! let detector = Detector::from_file("lect_v04.lect")?;
+//! let detector = Detector::from_file("lect_v05.lect")?;
 //!
 //! let res = detector.detect("ni zai gan ma ne, deng wo yi xia");
 //! assert_eq!(res.label, "zho_Latn");
@@ -47,7 +49,14 @@ pub mod labels;
 #[doc(hidden)]
 pub mod normalize;
 mod qgemm;
+#[doc(hidden)]
+pub mod segments;
+mod sha256;
 mod simd;
+#[cfg(target_arch = "aarch64")]
+mod simd_neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd_wasm;
 mod stage1;
 mod stage2;
 
@@ -62,32 +71,33 @@ pub use crate::engine::InferenceMode as Mode;
 pub use crate::labels::{
     LabelResolver, is_noise_label, is_romanized_label, iso639_1_to_3, iso639_3_to_1, split_label,
 };
+pub use crate::segments::{Segment, SegmentOptions};
 
 use crate::engine::{IndexedDetection, LectEngine};
 
-/// Filename of the default two-stage cascade bundle (`lect_v04.lect`, 31.41 MB).
-pub const DEFAULT_BUNDLE_FILENAME: &str = "lect_v04.lect";
+/// Filename of the default two-stage cascade bundle (`lect_v05.lect`, 31.41 MB).
+pub const DEFAULT_BUNDLE_FILENAME: &str = "lect_v05.lect";
 /// Expected SHA-256 hex digest of [`DEFAULT_BUNDLE_FILENAME`].
 pub const DEFAULT_BUNDLE_SHA256: &str =
-    "f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966";
+    "10972a2f88e88028b185cf18412e164a3695885dbd11813b114f80f70ec1d0a7";
 /// Hugging Face download URL for [`DEFAULT_BUNDLE_FILENAME`].
 pub const DEFAULT_BUNDLE_HF_URL: &str =
-    "https://huggingface.co/LiJiaHua1024/lect/resolve/main/lect_v04.lect";
+    "https://huggingface.co/LiJiaHua1024/lect/resolve/main/lect_v05.lect";
 /// GitHub Releases fallback download URL for [`DEFAULT_BUNDLE_FILENAME`].
 pub const DEFAULT_BUNDLE_GITHUB_URL: &str =
-    "https://github.com/LiJiaHua1024/lect/releases/download/v0.4.0/lect_v04.lect";
+    "https://github.com/LiJiaHua1024/lect/releases/download/v0.5.0/lect_v05.lect";
 
-/// Filename of the slim Stage-1-only fast bundle (`lect_v04_fast.lect`, 28.22 MB).
-pub const FAST_BUNDLE_FILENAME: &str = "lect_v04_fast.lect";
+/// Filename of the slim Stage-1-only fast bundle (`lect_v05_fast.lect`, 28.22 MB).
+pub const FAST_BUNDLE_FILENAME: &str = "lect_v05_fast.lect";
 /// Expected SHA-256 hex digest of [`FAST_BUNDLE_FILENAME`].
 pub const FAST_BUNDLE_SHA256: &str =
-    "1379b74ad517df6504946655b47bd6485c9cbca2d827e3e42ed0d9150712c621";
+    "efc3a1c8cbb615ec09fdad5d0ca3e3a0e0e0243f04200c32d579ae7cca44ebf2";
 /// Hugging Face download URL for [`FAST_BUNDLE_FILENAME`].
 pub const FAST_BUNDLE_HF_URL: &str =
-    "https://huggingface.co/LiJiaHua1024/lect/resolve/main/lect_v04_fast.lect";
+    "https://huggingface.co/LiJiaHua1024/lect/resolve/main/lect_v05_fast.lect";
 /// GitHub Releases fallback download URL for [`FAST_BUNDLE_FILENAME`].
 pub const FAST_BUNDLE_GITHUB_URL: &str =
-    "https://github.com/LiJiaHua1024/lect/releases/download/v0.4.0/lect_v04_fast.lect";
+    "https://github.com/LiJiaHua1024/lect/releases/download/v0.5.0/lect_v05_fast.lect";
 
 /// Errors returned when loading a `.lect` model bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,17 +245,34 @@ impl Detector {
     /// Load a `.lect` model bundle from disk using zero-copy `mmap`.
     ///
     /// The underlying file must remain immutable (not truncated or modified in place) for the
-    /// lifetime of this `Detector`. If the file may be mutated externally, load bytes into memory
-    /// and call [`Detector::from_bytes`] instead.
+    /// lifetime of this `Detector`. For single-handle SHA-256 verification without `mmap`
+    /// mutability hazards, call [`Detector::from_file_verified`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         let engine = LectEngine::open(path.as_ref()).map_err(Error::Bundle)?;
         Ok(Self::from_engine(engine))
     }
 
+    /// Load and SHA-256 verify a `.lect` model bundle from a single open file handle (zero TOCTOU).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_file_verified(
+        path: impl AsRef<Path>,
+        expected_sha256: &str,
+    ) -> Result<Self, Error> {
+        let engine =
+            LectEngine::open_verified(path.as_ref(), expected_sha256).map_err(Error::Bundle)?;
+        Ok(Self::from_engine(engine))
+    }
+
     /// Load a `.lect` model bundle from an in-memory byte slice.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let engine = LectEngine::from_bytes(bytes).map_err(Error::Bundle)?;
+        Ok(Self::from_engine(engine))
+    }
+
+    /// Verify in-memory bundle bytes against `expected_sha256` before loading.
+    pub fn from_bytes_verified(bytes: &[u8], expected_sha256: &str) -> Result<Self, Error> {
+        let engine = LectEngine::from_bytes_verified(bytes, expected_sha256).map_err(Error::Bundle)?;
         Ok(Self::from_engine(engine))
     }
 
@@ -298,6 +325,30 @@ impl Detector {
     /// When the `rayon` feature is enabled (default), large batches execute in parallel across CPU cores.
     pub fn detect_batch<S: AsRef<str> + Sync>(&self, texts: &[S]) -> Vec<Detection> {
         self.detect_batch_with(texts, &DetectOptions::default())
+    }
+
+    /// Segment a multilingual document into contiguous language spans with default options.
+    pub fn detect_segments(&self, text: &str) -> Vec<Segment> {
+        self.detect_segments_with(text, &SegmentOptions::default())
+    }
+
+    /// Segment a multilingual document into contiguous language spans with custom options.
+    pub fn detect_segments_with(&self, text: &str, opts: &SegmentOptions<'_>) -> Vec<Segment> {
+        let cand_idx = opts
+            .candidates
+            .map(|cs| self.resolver.resolve_candidate_indices(cs));
+        let prior_pairs = opts
+            .priors
+            .map(|ps| self.resolver.resolve_prior_log_weights(ps));
+        crate::segments::detect_segments_core(
+            &self.engine,
+            text,
+            opts.mode,
+            cand_idx.as_deref(),
+            prior_pairs.as_deref(),
+            opts.min_segment_chars,
+            opts.switch_penalty,
+        )
     }
 
     /// Detect languages for a batch of texts with custom options.
@@ -608,10 +659,10 @@ mod tests {
         if let Ok(p) = std::env::var("LECT_MODEL_PATH") {
             candidates.push(PathBuf::from(p));
         }
-        candidates.push(PathBuf::from("models/lect_v04.lect"));
-        candidates.push(PathBuf::from("../../models/lect_v04.lect"));
+        candidates.push(PathBuf::from("models/lect_v05.lect"));
+        candidates.push(PathBuf::from("../../models/lect_v05.lect"));
         if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-            candidates.push(PathBuf::from(home).join(".cache/lect/lect_v04.lect"));
+            candidates.push(PathBuf::from(home).join(".cache/lect/lect_v05.lect"));
         }
         candidates.into_iter().find(|p| p.is_file())
     }
@@ -693,5 +744,57 @@ mod tests {
         let m1 = det_mem.detect("ni zai gan ma ne, deng wo yi xia");
         assert_eq!(m1.label, r2.label);
         assert!((m1.prob - r2.prob).abs() < 1e-6);
+
+        // Verify zero-TOCTOU single-handle SHA-256 verification (valid passes, tampered rejects)
+        let det_v = Detector::from_file_verified(&path, DEFAULT_BUNDLE_SHA256)
+            .expect("verified bundle should load cleanly");
+        assert_eq!(det_v.detect("ni zai gan ma ne, deng wo yi xia").label, "zho_Latn");
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+        assert!(Detector::from_file_verified(&path, bad_sha).is_err());
+        let mut tampered = raw.clone();
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(Detector::from_bytes_verified(&tampered, DEFAULT_BUNDLE_SHA256).is_err());
+
+        // Verify long-document O(1) multi-window sampling keeps calibrated confidence high
+        let long_para = "Language identification in production systems must handle both short conversational utterances and multi-page technical articles without losing calibration or spending milliseconds normalizing megabytes of prose. ";
+        let long_doc = long_para.repeat(90); // ~19 KB English document
+        let r_long_fast = det.detect_with(&long_doc, &DetectOptions::default().with_mode(Mode::Fast));
+        assert_eq!(r_long_fast.label, "eng_Latn");
+        assert!(r_long_fast.prob > 0.70, "long fast prob too soft: {}", r_long_fast.prob);
+        assert!(r_long_fast.is_reliable);
+        let r_long_auto = det.detect(&long_doc);
+        assert_eq!(r_long_auto.label, "eng_Latn");
+        assert!(r_long_auto.prob > 0.75, "long auto prob too soft: {}", r_long_auto.prob);
+        assert!(r_long_auto.is_reliable);
+
+        let long_code = "SELECT user_id, COUNT(*) AS cnt FROM telemetry_events WHERE status = 200 GROUP BY user_id;\n".repeat(40);
+        let r_long_code = det.detect(&long_code);
+        assert!(r_long_code.is_noise, "long SQL should remain noise, got {}", r_long_code.label);
+        assert!(!r_long_code.is_reliable);
+
+        // Verify native multi-language span segmentation (`detect_segments`)
+        assert!(det.detect_segments("").is_empty());
+        assert!(det.detect_segments("   \n\t  ").is_empty());
+
+        let mixed = "Hello world, this is an English introduction. Bonjour tout le monde, comment allez-vous aujourd'hui? 今天天气真好，我们去公园散步吧。";
+        let segs = det.detect_segments(mixed);
+        assert_eq!(segs.len(), 3, "expected 3 segments, got {segs:?}");
+        assert_eq!(segs[0].iso639_1, Some("en"));
+        assert_eq!(segs[1].iso639_1, Some("fr"));
+        assert_eq!(segs[2].iso639_1, Some("zh"));
+        for s in &segs {
+            assert_eq!(&mixed[s.byte_start..s.byte_end], s.text);
+            let char_slice: String = mixed.chars().skip(s.start).take(s.end - s.start).collect();
+            assert_eq!(char_slice, s.text);
+        }
+
+        let code_mixed = "Please inspect this query carefully.\nSELECT user_id, COUNT(*) FROM events WHERE status = 200;\nПривет, как у тебя сегодня дела?";
+        let segs_cm = det.detect_segments(code_mixed);
+        assert_eq!(segs_cm.len(), 3, "expected 3 code-mixed segments, got {segs_cm:?}");
+        assert_eq!(segs_cm[0].iso639_1, Some("en"));
+        assert!(segs_cm[1].is_noise);
+        assert_eq!(segs_cm[2].iso639_1, Some("ru"));
     }
 }

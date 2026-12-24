@@ -380,6 +380,8 @@ def extract_hash_ids(
     - Non-ASCII character unigrams (`u:<ch>`) for CJK Hans/Hant/Yue & diacritic scripts
     - Auto-collapsed char 2..4-grams (`c:<ng>`) in borderline 55%-65% spacing band
     """
+    if num_buckets <= 0 or (num_buckets & (num_buckets - 1)) != 0:
+        raise ValueError(f"num_buckets must be a positive power of two, got {num_buckets}")
     mask = num_buckets - 1
     clean_text = normalize_homoglyphs(text)
     if "  " in clean_text:

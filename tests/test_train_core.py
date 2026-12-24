@@ -175,3 +175,225 @@ def test_models_forward_dual_head_and_int8_parity(tmp_path: Path) -> None:
     assert np.allclose(fp32_logits, int8_logits, atol=5e-2), f"Max diff: {np.max(np.abs(fp32_logits - int8_logits))}"
     pred = adapter.predict_with_candidates("id1", text, ["zho_Latn", "eng_Latn"])
     assert pred.pred in ("zho_Latn", "eng_Latn")
+
+
+def test_extract_hash_ids_power_of_two_guard() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="power of two"):
+        extract_hash_ids("hello world", num_buckets=1000)
+    with pytest.raises(ValueError, match="power of two"):
+        extract_hash_ids("hello world", num_buckets=0)
+
+
+def test_compute_kd_loss_exact_lse_preserves_tail_mass() -> None:
+    from train.train_ablation import compute_kd_loss_rows
+
+    # Uniform teacher across 122 classes: top-16 holds only 16/122 of mass, tail holds 106/122.
+    # Exact lumped (Top-16 + Tail) KL between uniform teacher and uniform student must be ~0,
+    # and true teacher top-1 probability must be 1/122 (not 1/16!).
+    t_full = torch.zeros(2, NUM_CLASSES, dtype=torch.float32)
+    s_full = torch.zeros(2, NUM_CLASSES, dtype=torch.float32)
+    tau = 2.0
+    top_v, top_i = torch.topk(t_full, k=16, dim=1)
+    lse_t1 = torch.logsumexp(t_full, dim=1)
+    lse_tau = torch.logsumexp(t_full / tau, dim=1)
+
+    kd_exact, top1_p = compute_kd_loss_rows(
+        s_full,
+        top_i,
+        top_v,
+        kd_temp=tau,
+        t_lse_t1=lse_t1,
+        t_lse_tau=lse_tau,
+        cached_tau=tau,
+    )
+    assert torch.allclose(kd_exact, torch.zeros_like(kd_exact), atol=1e-5)
+    assert torch.allclose(top1_p, torch.full_like(top1_p, 1.0 / NUM_CLASSES), atol=1e-5)
+
+    # Non-uniform teacher: student matching teacher logits yields ~0 KL; mismatched student yields >0 KL
+    rng_t = torch.Generator().manual_seed(42)
+    t_logits = torch.randn(4, NUM_CLASSES, generator=rng_t) * 2.0
+    tv, ti = torch.topk(t_logits, k=16, dim=1)
+    l1 = torch.logsumexp(t_logits, dim=1)
+    lt = torch.logsumexp(t_logits / tau, dim=1)
+    kd_same, tp1 = compute_kd_loss_rows(t_logits, ti, tv, kd_temp=tau, t_lse_t1=l1, t_lse_tau=lt, cached_tau=tau)
+    kd_diff, _ = compute_kd_loss_rows(-t_logits, ti, tv, kd_temp=tau, t_lse_t1=l1, t_lse_tau=lt, cached_tau=tau)
+    assert torch.allclose(kd_same, torch.zeros_like(kd_same), atol=1e-4)
+    assert torch.all(kd_diff > 0.5)
+    expected_tp1 = torch.softmax(t_logits, dim=1).max(dim=1).values
+    assert torch.allclose(tp1, expected_tp1, atol=1e-5)
+
+
+def test_doc_disjoint_split_and_tiny_class_guard() -> None:
+    from train.data_pipeline import split_dev_select_cal, split_rows_doc_disjoint
+
+    # Paragraphs sharing doc_id must NEVER split across dev and train
+    rows = [{"text": f"doc {d} para {p}", "src": "hplt2", "doc_id": f"d{d}"} for d in range(30) for p in range(4)]
+    dev_r, tr_r = split_rows_doc_disjoint(rows, dev_ratio=0.15, rng=random.Random(7))
+    dev_docs = {r["doc_id"] for r in dev_r}
+    tr_docs = {r["doc_id"] for r in tr_r}
+    assert dev_docs and tr_docs
+    assert dev_docs.isdisjoint(tr_docs)
+
+    # Tiny class (<= 40 rows) must keep >= 80% in train and never leave train empty
+    tiny = [{"text": f"line {i}", "src": "opus100"} for i in range(15)]
+    dev_t, tr_t = split_rows_doc_disjoint(tiny, dev_ratio=0.025, rng=random.Random(7))
+    assert len(tr_t) >= 12
+    assert len(dev_t) + len(tr_t) == 15
+
+    singleton = [{"text": "only one", "src": "opus100"}]
+    dev_s, tr_s = split_rows_doc_disjoint(singleton, dev_ratio=0.025, rng=random.Random(7))
+    assert len(dev_s) == 0 and len(tr_s) == 1
+
+    # Dev select/cal split is stratified ~50/50 and disjoint
+    dev_recs = [{"text": f"s{i}", "label": "eng_Latn", "kind": "native"} for i in range(20)]
+    vs, vc = split_dev_select_cal(dev_recs, seed=11)
+    assert len(vs) == 10 and len(vc) == 10
+    assert {r["text"] for r in vs}.isdisjoint({r["text"] for r in vc})
+
+
+def test_export_single_dilated_block_and_small_label_eval(tmp_path: Path) -> None:
+    from train.eval_adapter import LectTorchAdapter, _prediction_from_logits
+    from train.export_lect import export_lect_bundle
+    from train.script_guard import V1_LABELS_ORDERED
+
+    # 1. Small 2-class label set must not crash argpartition, and noise candidate is never reliable
+    pred2 = _prediction_from_logits("s1", np.array([2.0, 0.5], dtype=np.float32), ["eng_Latn", "fra_Latn"], 0.5)
+    assert pred2.pred == "eng_Latn" and len(pred2.top_k) == 2
+    pred_noise = _prediction_from_logits(
+        "s2", np.array([0.1, 4.0], dtype=np.float32), ["eng_Latn", "zxx_Zxxx"], 0.5, candidates=["zxx_Zxxx"]
+    )
+    assert pred_noise.pred == "zxx_Zxxx" and pred_noise.is_reliable is False
+    pred_miss = _prediction_from_logits(
+        "s3", np.array([2.0, 0.5], dtype=np.float32), ["eng_Latn", "fra_Latn"], 0.5, candidates=["deu_Latn"]
+    )
+    assert pred_miss.pred is None and pred_miss.is_reliable is False
+
+    # 2. Single-block LayerNorm ByteCNN exports cleanly and matches homoglyph-normalized logits
+    s1 = HashLinearNet(num_buckets=1024, embed_dim=16, hidden_dim=32, use_pad_bucket=True).eval()
+    s2 = ByteCNNNet(
+        byte_embed_dim=16,
+        branch_channels=16,
+        cnn_out_dim=32,
+        hidden_dim=32,
+        num_dilated_blocks=1,
+        has_noise_head=True,
+        norm_type="layernorm",
+    ).eval()
+    s1_pt = tmp_path / "s1.pt"
+    s2_pt = tmp_path / "s2.pt"
+    torch.save(
+        {
+            "config": s1.config_dict(),
+            "state_dict": s1.state_dict(),
+            "labels": list(V1_LABELS_ORDERED),
+            "temperature": 1.0,
+            "rel_thresh": 0.3,
+        },
+        s1_pt,
+    )
+    torch.save(
+        {
+            "config": s2.config_dict(),
+            "state_dict": s2.state_dict(),
+            "labels": list(V1_LABELS_ORDERED),
+            "temperature": 1.0,
+            "rel_thresh": 0.3,
+            "noise_thresh": 0.5,
+        },
+        s2_pt,
+    )
+    out_bundle = tmp_path / "test_blk1.lect"
+    meta = export_lect_bundle(s1_pt, out_bundle, stage1_quant="u4", stage2_pt=s2_pt)
+    assert out_bundle.exists() and meta["has_stage2"] is True
+
+    ad = LectTorchAdapter("test_s2", s2_pt)
+    ad.load()
+    l_ascii, _ = ad.compute_logits_and_noise("Hello world")
+    l_homo, _ = ad.compute_logits_and_noise("H\u03b5llo world")
+    assert np.allclose(l_ascii, l_homo, atol=1e-5)
+
+
+def test_ingest_v05_strict_canary_and_script_guard(tmp_path: Path) -> None:
+    import json
+    import zipfile
+
+    import pytest
+
+    from bench.decontam import DecontamIndex
+    from train.ingest_gemini_outputs_v05 import ingest_v05
+
+    priv_dir = tmp_path / "private"
+    priv_dir.mkdir()
+    private_meta = {
+        "c1": {"kind": "canary", "shard": "aud_00", "gold_label": "hrv_Latn", "text": "svjezi kruh i mlijeko"},
+        "c2": {"kind": "canary", "shard": "aud_00", "gold_label": "srp_Latn", "text": "hleb i mleko voz"},
+        "r1": {"kind": "audit", "shard": "aud_00", "raw_label": "hrv_Latn", "src": "opus100", "text": "gde si brate"},
+    }
+    (priv_dir / "wave1_private_manifest.json").write_text(json.dumps(private_meta), encoding="utf-8")
+
+    dc_path = tmp_path / "decontam.json.zst"
+    dc = DecontamIndex()
+    dc.add_text("blocked eval text")
+    dc.save(dc_path)
+
+    # 1. Missing 1 canary must abort BEFORE creating any output files
+    bad_zip = tmp_path / "missing_canary.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr(
+            "outputs/audit/aud_00.jsonl",
+            json.dumps({"id": "c1", "label": "hrv_Latn", "confidence": "high"}) + "\n",
+        )
+    out_abort = tmp_path / "out_abort"
+    with pytest.raises(RuntimeError, match="Canary QA FAILED"):
+        ingest_v05(bad_zip, private_root=priv_dir, out_dir=out_abort, decontam_path=dc_path)
+    assert not out_abort.exists()
+
+    # 2. Oversized ZIP entry must be rejected by bounded reader
+    with pytest.raises(ValueError, match="exceeds"):
+        ingest_v05(bad_zip, private_root=priv_dir, out_dir=out_abort, decontam_path=dc_path, max_entry_bytes=16)
+
+    # 3. Local 6-wave directory: valid canaries + Wave 5 Hangul loanword check + Wave 6 entity check
+    work_dir = tmp_path / "work"
+    (work_dir / "wave1" / "out").mkdir(parents=True)
+    (work_dir / "wave1" / "in").mkdir(parents=True)
+    # Input files under in/ must be ignored by ingester
+    (work_dir / "wave1" / "in" / "aud_00.jsonl").write_text(
+        json.dumps({"id": "c1", "text": "ignored input"}) + "\n", encoding="utf-8"
+    )
+    (work_dir / "wave1" / "out" / "aud_00.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "c1", "label": "hrv_Latn", "confidence": "high"}),
+                json.dumps({"id": "c2", "label": "srp_Latn", "confidence": "high"}),
+                json.dumps({"id": "r1", "label": "srp_Latn", "confidence": "high"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (work_dir / "wave5" / "out").mkdir(parents=True)
+    (work_dir / "wave5" / "out" / "loan_02.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"text": "GitHub PR 리뷰 부탁드립니다", "label": "kor_Hang"}),
+                json.dumps({"text": "pure english text no hangul", "label": "kor_Hang"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (work_dir / "wave6" / "out").mkdir(parents=True)
+    (work_dir / "wave6" / "out" / "clean_ent_05.jsonl").write_text(
+        json.dumps({"text": "订单 #8841 金额 299 元请发至 cs@demo.cn", "label": "zho_Hans"}) + "\n",
+        encoding="utf-8",
+    )
+    out_ok = tmp_path / "out_ok"
+    rep = ingest_v05(work_dir, private_root=priv_dir, out_dir=out_ok, decontam_path=dc_path)
+    assert rep["wave1_canary"]["qa"] == "2/2"
+    assert rep["wave1_dirty_excluded"] == 1
+    assert rep["wave5_mixed_clean"] == 1
+    assert rep["wave5_mixed_dropped"].get("bad_script") == 1
+    assert rep["wave6_clean"] == 1
+

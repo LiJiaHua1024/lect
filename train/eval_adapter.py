@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from bench.baselines import DetectorAdapter
+from bench.baselines import DetectorAdapter, _is_romanized_candidate
 from bench.metrics import Prediction
 from bench.taxonomy import canonicalize_general, canonicalize_strict
 from train.features import (
@@ -18,6 +18,7 @@ from train.features import (
     extract_hash_ids,
     extract_struct_features,
     normalize_bytes_text,
+    normalize_homoglyphs,
 )
 
 PILOT_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints" / "pilot_v1"
@@ -81,37 +82,53 @@ def _prediction_from_logits(
         cand_gen = {canonicalize_general(c): c for c in candidates}
         matched_idx: list[int] = []
         matched_out: list[str] = []
+        seen_idx: set[int] = set()
         for idx, lbl in enumerate(labels):
-            if lbl in ("zxx_Zxxx", "und_Zyyy"):
-                continue
             sc = canonicalize_strict(lbl)
             if sc in cand_exact:
-                matched_idx.append(idx)
-                matched_out.append(cand_exact[sc])
-            else:
+                if idx not in seen_idx:
+                    seen_idx.add(idx)
+                    matched_idx.append(idx)
+                    matched_out.append(cand_exact[sc])
+            elif lbl not in ("zxx_Zxxx", "und_Zyyy"):
                 cg = canonicalize_general(lbl)
-                if cg in cand_gen and not cand_gen[cg].endswith("_Latn"):
+                if cg in cand_gen and not _is_romanized_candidate(cand_gen[cg]) and idx not in seen_idx:
+                    seen_idx.add(idx)
                     matched_idx.append(idx)
                     matched_out.append(cand_gen[cg])
-        if matched_idx:
-            sub_logits = logits[matched_idx]
-            sub_probs = _softmax_np(sub_logits)
-            order = np.argsort(-sub_probs)
-            best_pos = int(order[0])
-            top_k = [(matched_out[int(p)], float(sub_probs[int(p)])) for p in order[:10]]
-            best_lbl = matched_out[best_pos]
-            best_p = float(sub_probs[best_pos])
+        if not matched_idx:
             return Prediction(
                 sample_id=sample_id,
-                pred=best_lbl,
-                prob=best_p,
-                is_reliable=best_p >= rel_thresh,
-                top_k=top_k,
-                raw_label=best_lbl,
+                pred=None,
+                prob=0.0,
+                is_reliable=False,
+                top_k=[],
+                raw_label=None,
             )
+        sub_logits = logits[matched_idx]
+        sub_probs = _softmax_np(sub_logits)
+        order = np.argsort(-sub_probs)
+        best_pos = int(order[0])
+        k_sub = min(10, len(order))
+        top_k = [(matched_out[int(p)], float(sub_probs[int(p)])) for p in order[:k_sub]]
+        best_lbl = matched_out[best_pos]
+        best_p = float(sub_probs[best_pos])
+        is_special = best_lbl in ("zxx_Zxxx", "und_Zyyy")
+        return Prediction(
+            sample_id=sample_id,
+            pred=best_lbl,
+            prob=best_p,
+            is_reliable=(not is_special) and (best_p >= rel_thresh),
+            top_k=top_k,
+            raw_label=best_lbl,
+        )
 
     probs = _fuse_probs_with_noise(logits, labels, noise_prob, noise_alpha=noise_alpha)
-    top_idx = np.argpartition(-probs, 10)[:10]
+    k = min(10, len(probs))
+    if k < len(probs):
+        top_idx = np.argpartition(-probs, k - 1)[:k]
+    else:
+        top_idx = np.arange(len(probs))
     top_idx = top_idx[np.argsort(-probs[top_idx])]
     top_k = [(labels[int(i)], float(probs[int(i)])) for i in top_idx]
     best_lbl, best_p = top_k[0]
@@ -272,7 +289,7 @@ class LectTorchAdapter(DetectorAdapter):
             if self._arch in ("byte_cnn", "hybrid"):
                 if self._norm_type == "layernorm":
                     # Length-invariant Channel LayerNorm: run at true input byte length (3-6x faster on short text!)
-                    raw = normalize_bytes_text(text).encode("utf-8", errors="ignore")
+                    raw = normalize_bytes_text(normalize_homoglyphs(text)).encode("utf-8", errors="ignore")
                     n = len(raw)
                     if n == 0:
                         b_t = torch.full((1, 8), BYTE_PAD_ID, dtype=torch.long)
@@ -391,16 +408,21 @@ class LectCascadeAdapter(DetectorAdapter):
 
     def _route(self, text: str) -> tuple[np.ndarray, float, float | None]:
         self.total_calls += 1
-        logits1, st_full = self._s1.compute_logits_with_struct(text)
+        clean_text = normalize_homoglyphs(text)
+        logits1, st_full = self._s1.compute_logits_with_struct(clean_text)
         probs1 = _softmax_np(logits1)
-        top2 = np.argpartition(-probs1, 2)[:2]
-        if probs1[top2[0]] < probs1[top2[1]]:
-            top2[0], top2[1] = top2[1], top2[0]
-        p1, p2 = float(probs1[top2[0]]), float(probs1[top2[1]])
-        top1_lbl = self._s1._labels[int(top2[0])]
+        if len(probs1) >= 2:
+            top2 = np.argpartition(-probs1, 1)[:2]
+            if probs1[top2[0]] < probs1[top2[1]]:
+                top2[0], top2[1] = top2[1], top2[0]
+            p1, p2 = float(probs1[top2[0]]), float(probs1[top2[1]])
+            top1_lbl = self._s1._labels[int(top2[0])]
+        else:
+            p1, p2 = float(probs1[0]), 0.0
+            top1_lbl = self._s1._labels[0]
 
         if (
-            len(text) >= self.min_len
+            len(clean_text) >= self.min_len
             and p1 >= self.tau
             and (p1 - p2) >= self.margin
             and top1_lbl not in ("zxx_Zxxx", "und_Zyyy")

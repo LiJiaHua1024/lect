@@ -15,6 +15,7 @@ import json
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import zstandard as zstd
@@ -48,12 +49,13 @@ def _featurize_chunk(
     num_buckets: int,
     max_hashes: int,
     max_bytes: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     n = len(chunk)
     hash_lists: list[list[int]] = []
     hash_lens = np.empty(n, dtype=np.int32)
     byte_arr = np.zeros((n, max_bytes), dtype=np.uint8)
     byte_lens = np.empty(n, dtype=np.uint16)
+    char_lens = np.empty(n, dtype=np.uint16)
     struct_arr = np.empty((n, D_STRUCT), dtype=np.float16)
     labels = np.empty(n, dtype=np.int16)
     kinds = np.empty(n, dtype=np.uint8)
@@ -63,6 +65,7 @@ def _featurize_chunk(
 
     for i, (text, y, kind_id) in enumerate(chunk):
         clean_text = normalize_homoglyphs(text)
+        char_lens[i] = min(65535, len(clean_text))
         hids = extract_hash_ids(clean_text, num_buckets=num_buckets, max_features=max_hashes)
         hash_lists.append(hids)
         hash_lens[i] = len(hids)
@@ -84,7 +87,7 @@ def _featurize_chunk(
         kinds[i] = kind_id
 
     flat_hashes = np.fromiter((h for hl in hash_lists for h in hl), dtype=np.int32, count=int(hash_lens.sum()))
-    return flat_hashes, hash_lens, byte_arr, byte_lens, struct_arr, labels, kinds
+    return flat_hashes, hash_lens, byte_arr, byte_lens, char_lens, struct_arr, labels, kinds
 
 
 def _worker_star(args: tuple[list[tuple[str, int, int]], int, int, int]) -> tuple[np.ndarray, ...]:
@@ -128,6 +131,8 @@ def featurize_split(
     workers: int = 8,
     chunk_size: int = 8192,
 ) -> dict[str, int | float]:
+    if num_buckets <= 0 or (num_buckets & (num_buckets - 1)) != 0:
+        raise ValueError(f"num_buckets must be a positive power of two, got {num_buckets}")
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
     total_n = _count_jsonl_zst(jsonl_zst)
@@ -135,6 +140,7 @@ def featurize_split(
 
     byte_mm = open_memmap(out_dir / f"{split_name}_byte_ids.npy", mode="w+", dtype=np.uint8, shape=(total_n, max_bytes))
     blen_mm = open_memmap(out_dir / f"{split_name}_byte_lens.npy", mode="w+", dtype=np.uint16, shape=(total_n,))
+    clen_mm = open_memmap(out_dir / f"{split_name}_char_lens.npy", mode="w+", dtype=np.uint16, shape=(total_n,))
     struct_mm = open_memmap(out_dir / f"{split_name}_struct.npy", mode="w+", dtype=np.float16, shape=(total_n, D_STRUCT))
     label_mm = open_memmap(out_dir / f"{split_name}_labels.npy", mode="w+", dtype=np.int16, shape=(total_n,))
     kind_mm = open_memmap(out_dir / f"{split_name}_kinds.npy", mode="w+", dtype=np.uint8, shape=(total_n,))
@@ -164,10 +170,11 @@ def featurize_split(
                     break
             if not pending:
                 break
-            for fh_arr, hl_arr, b_arr, bl_arr, st_arr, y_arr, k_arr in ex.map(_worker_star, pending):
+            for fh_arr, hl_arr, b_arr, bl_arr, cl_arr, st_arr, y_arr, k_arr in ex.map(_worker_star, pending):
                 m = len(y_arr)
                 byte_mm[row_cursor : row_cursor + m] = b_arr
                 blen_mm[row_cursor : row_cursor + m] = bl_arr
+                clen_mm[row_cursor : row_cursor + m] = cl_arr
                 struct_mm[row_cursor : row_cursor + m] = st_arr
                 label_mm[row_cursor : row_cursor + m] = y_arr
                 kind_mm[row_cursor : row_cursor + m] = k_arr
@@ -186,11 +193,12 @@ def featurize_split(
 
     byte_mm.flush()
     blen_mm.flush()
+    clen_mm.flush()
     struct_mm.flush()
     label_mm.flush()
     kind_mm.flush()
     offsets_mm.flush()
-    del byte_mm, blen_mm, struct_mm, label_mm, kind_mm, offsets_mm
+    del byte_mm, blen_mm, clen_mm, struct_mm, label_mm, kind_mm, offsets_mm
 
     # Convert raw int32 hash stream into standard .npy with a single header write
     hash_mm = open_memmap(out_dir / f"{split_name}_hash_ids.npy", mode="w+", dtype=np.int32, shape=(hash_cursor,))
@@ -241,8 +249,19 @@ def main() -> None:
         num_buckets=args.num_buckets,
         workers=args.workers,
     )
+    meta_out: dict[str, Any] = {"train": train_meta, "dev": dev_meta}
+    for extra_split in ("val_select", "val_cal"):
+        sp_path = args.data_dir / f"{extra_split}.jsonl.zst"
+        if sp_path.exists():
+            meta_out[extra_split] = featurize_split(
+                sp_path,
+                cache_dir,
+                extra_split,
+                num_buckets=args.num_buckets,
+                workers=args.workers,
+            )
     (cache_dir / "meta.json").write_text(
-        json.dumps({"train": train_meta, "dev": dev_meta}, indent=2),
+        json.dumps(meta_out, indent=2),
         encoding="utf-8",
     )
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use lect::engine::{IndexedDetection, InferenceMode, LectEngine};
 use lect::labels::{is_noise_label, is_romanized_label, iso639_3_to_1, split_label};
+use lect::segments::detect_segments_core;
 use lect::{casefold, features, normalize};
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -628,6 +629,160 @@ impl Detection {
     }
 }
 
+/// A contiguous language span returned by `detect_segments()` (native Rust frozen object).
+#[pyclass(frozen, from_py_object, module = "lect.types")]
+#[derive(Clone)]
+pub struct Segment {
+    #[pyo3(get)]
+    start: usize,
+    #[pyo3(get)]
+    end: usize,
+    #[pyo3(get)]
+    text: String,
+    #[pyo3(get)]
+    label: String,
+    #[pyo3(get)]
+    language: String,
+    #[pyo3(get)]
+    script: String,
+    #[pyo3(get)]
+    prob: f64,
+    #[pyo3(get)]
+    is_reliable: bool,
+    #[pyo3(get)]
+    iso639_1: Option<String>,
+    #[pyo3(get)]
+    is_romanized: bool,
+    #[pyo3(get)]
+    is_noise: bool,
+}
+
+impl Segment {
+    fn from_core_seg(s: lect::Segment) -> Self {
+        Self {
+            start: s.start,
+            end: s.end,
+            text: s.text,
+            label: s.label,
+            language: s.language,
+            script: s.script,
+            prob: s.prob as f64,
+            is_reliable: s.is_reliable,
+            iso639_1: s.iso639_1.map(str::to_owned),
+            is_romanized: s.is_romanized,
+            is_noise: s.is_noise,
+        }
+    }
+
+    fn eq_seg(&self, other: &Self) -> bool {
+        self.start == other.start
+            && self.end == other.end
+            && self.text == other.text
+            && self.label == other.label
+            && self.language == other.language
+            && self.script == other.script
+            && self.prob == other.prob
+            && self.is_reliable == other.is_reliable
+            && self.iso639_1 == other.iso639_1
+            && self.is_romanized == other.is_romanized
+            && self.is_noise == other.is_noise
+    }
+}
+
+#[pymethods]
+impl Segment {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (start, end, text, label, language, script, prob, is_reliable, iso639_1=None, is_romanized=false, is_noise=false))]
+    fn new(
+        start: usize,
+        end: usize,
+        text: String,
+        label: String,
+        language: String,
+        script: String,
+        prob: f64,
+        is_reliable: bool,
+        iso639_1: Option<String>,
+        is_romanized: bool,
+        is_noise: bool,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            text,
+            label,
+            language,
+            script,
+            prob,
+            is_reliable,
+            iso639_1,
+            is_romanized,
+            is_noise,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        let iso = match &self.iso639_1 {
+            Some(s) => format!("'{s}'"),
+            None => "None".to_string(),
+        };
+        let py_bool = |b: bool| if b { "True" } else { "False" };
+        format!(
+            "Segment(start={}, end={}, text={:?}, label='{}', language='{}', script='{}', prob={}, is_reliable={}, iso639_1={}, is_romanized={}, is_noise={})",
+            self.start,
+            self.end,
+            self.text,
+            self.label,
+            self.language,
+            self.script,
+            self.prob,
+            py_bool(self.is_reliable),
+            iso,
+            py_bool(self.is_romanized),
+            py_bool(self.is_noise),
+        )
+    }
+
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let cls = py.get_type::<Segment>().into_any().unbind();
+        let args = (
+            self.start,
+            self.end,
+            self.text.as_str(),
+            self.label.as_str(),
+            self.language.as_str(),
+            self.script.as_str(),
+            self.prob,
+            self.is_reliable,
+            self.iso639_1.as_deref(),
+            self.is_romanized,
+            self.is_noise,
+        )
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        Ok((cls, args))
+    }
+
+    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<Py<PyAny>> {
+        let py = other.py();
+        if let Ok(o) = other.extract::<PyRef<'_, Segment>>() {
+            match op {
+                CompareOp::Eq => Ok(self.eq_seg(&o).into_pyobject(py)?.to_owned().into_any().unbind()),
+                CompareOp::Ne => Ok((!self.eq_seg(&o)).into_pyobject(py)?.to_owned().into_any().unbind()),
+                _ => Ok(py.NotImplemented()),
+            }
+        } else {
+            match op {
+                CompareOp::Eq => Ok(false.into_pyobject(py)?.to_owned().into_any().unbind()),
+                CompareOp::Ne => Ok(true.into_pyobject(py)?.to_owned().into_any().unbind()),
+                _ => Ok(py.NotImplemented()),
+            }
+        }
+    }
+}
+
 type PyDetectionTuple = (Py<PyString>, f32, bool, bool, Vec<(Py<PyString>, f32)>);
 
 /// Push valid UTF-8 bytes from a Python `str`, replacing lone UTF-16 surrogates with U+FFFD
@@ -818,9 +973,17 @@ impl NativeEngine {
 #[pymethods]
 impl NativeEngine {
     #[new]
-    fn new(py: Python<'_>, bundle_path: PathBuf) -> PyResult<Self> {
+    #[pyo3(signature = (bundle_path, expected_sha256=None))]
+    fn new(
+        py: Python<'_>,
+        bundle_path: PathBuf,
+        expected_sha256: Option<String>,
+    ) -> PyResult<Self> {
         let inner = py
-            .detach(|| LectEngine::open(&bundle_path))
+            .detach(|| match expected_sha256.as_deref() {
+                Some(sha) => LectEngine::open_verified(&bundle_path, sha),
+                None => LectEngine::open(&bundle_path),
+            })
             .map_err(PyValueError::new_err)?;
         let meta: Vec<PyLabelMeta> = inner
             .labels()
@@ -977,6 +1140,58 @@ impl NativeEngine {
             .collect())
     }
 
+    /// Segment a multilingual document into contiguous language spans in native Rust.
+    #[pyo3(signature = (text, mode="auto", candidates=None, priors=None, min_segment_chars=12, switch_penalty=1.8))]
+    #[allow(clippy::too_many_arguments)]
+    fn detect_segments_obj(
+        &self,
+        py: Python<'_>,
+        text: &Bound<'_, PyString>,
+        mode: &str,
+        candidates: Option<Vec<String>>,
+        priors: Option<HashMap<String, f32>>,
+        min_segment_chars: usize,
+        switch_penalty: f32,
+    ) -> PyResult<Vec<Segment>> {
+        let m = self.check_mode(mode)?;
+        let cand_idx = self.resolve_cands(candidates)?;
+        let prior_pairs = self.resolve_priors(priors)?;
+        let owned: String;
+        let text_ref: &str = if let Ok(s) = text.to_str() {
+            s
+        } else {
+            let mut buf = Vec::new();
+            push_py_str_lossy(text, &mut buf)?;
+            owned = String::from_utf8(buf).unwrap_or_default();
+            &owned
+        };
+        let segs = if text_ref.len() > 2048 {
+            let owned_copy = text_ref.to_owned();
+            py.detach(|| {
+                detect_segments_core(
+                    &self.inner,
+                    &owned_copy,
+                    m,
+                    cand_idx.as_deref(),
+                    prior_pairs.as_deref(),
+                    min_segment_chars,
+                    switch_penalty,
+                )
+            })
+        } else {
+            detect_segments_core(
+                &self.inner,
+                text_ref,
+                m,
+                cand_idx.as_deref(),
+                prior_pairs.as_deref(),
+                min_segment_chars,
+                switch_penalty,
+            )
+        };
+        Ok(segs.into_iter().map(Segment::from_core_seg).collect())
+    }
+
     /// Diagnostic helper for bit-exact parity testing against Python `train.features`.
     fn debug_features(&self, text: &str) -> (Vec<u32>, Vec<f32>, Vec<u16>) {
         let (h, st, b) = self.inner.debug_features(text);
@@ -1025,6 +1240,7 @@ fn extract_struct_batch_py(py: Python<'_>, texts: Vec<String>) -> Vec<Vec<f32>> 
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Candidate>()?;
     m.add_class::<Detection>()?;
+    m.add_class::<Segment>()?;
     m.add_class::<NativeEngine>()?;
     m.add_function(wrap_pyfunction!(casefold_py, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_homoglyphs_py, m)?)?;

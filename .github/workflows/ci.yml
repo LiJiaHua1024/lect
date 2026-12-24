@@ -26,24 +26,26 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/lect
-          key: lect-model-v04-f21992cf
+          key: lect-model-v05-10972a2f
       - name: Download verified model bundle for live Rust tests
         if: steps.cache-model-rust.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/.cache/lect
-          curl -fSL --retry 3 -o ~/.cache/lect/lect_v04.lect \
-            https://huggingface.co/LiJiaHua1024/lect/resolve/main/lect_v04.lect \
-            || curl -fSL --retry 3 -o ~/.cache/lect/lect_v04.lect \
-            https://github.com/LiJiaHua1024/lect/releases/download/v0.4.0/lect_v04.lect
-          echo "f21992cf594e47e7203f4975cd678dd9e6c9bec48c52009276515c0aa460f966  $HOME/.cache/lect/lect_v04.lect" | sha256sum -c -
+          curl -fSL --retry 3 -o ~/.cache/lect/lect_v05.lect \
+            https://huggingface.co/LiJiaHua1024/lect/resolve/main/lect_v05.lect \
+            || curl -fSL --retry 3 -o ~/.cache/lect/lect_v05.lect \
+            https://github.com/LiJiaHua1024/lect/releases/download/v0.5.0/lect_v05.lect
+          echo "10972a2f88e88028b185cf18412e164a3695885dbd11813b114f80f70ec1d0a7  $HOME/.cache/lect/lect_v05.lect" | sha256sum -c -
       - name: Cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Rust unit tests (default and no-default-features)
         run: |
           cargo test -p lect
           cargo test -p lect --no-default-features
-      - name: WebAssembly target check
-        run: cargo check -p lect --target wasm32-unknown-unknown --no-default-features
+      - name: WebAssembly target check (scalar + simd128)
+        run: |
+          cargo check -p lect --target wasm32-unknown-unknown --no-default-features
+          RUSTFLAGS="-C target-feature=+simd128" cargo check -p lect --target wasm32-unknown-unknown --no-default-features
       - name: Rustdoc check
         env:
           RUSTDOCFLAGS: -D warnings
@@ -73,11 +75,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/lect
-          key: lect-model-v04-f21992cf
+          key: lect-model-v05-10972a2f
       - name: Download verified model bundle
         run: uv run --group dev lect download --quiet
       - name: Ruff lint
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-        run: uv run --group dev ruff check src tests
+        run: uv run --group dev ruff check src bench train tests
       - name: Run unit tests (including live inference)
         run: uv run --group dev pytest -q tests/test_lect_api.py

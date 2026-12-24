@@ -20,20 +20,20 @@ Existing open-source LID libraries generally split into two groups:
 - Fast n-gram or dictionary libraries (`eld`, `fastText`, `py3langid`) score 0% on informal keyboard romanizations (`ni zai gan ma`, `chotto matte kudasai`, `bhai kal milte hain`) and often lack reliable low-FPR abstention on code snippets, domains, dates, or gibberish.
 - Larger models (`lingua` at ~1.37 GB RAM, `GlotLID` at ~745 MB RAM, `OpenLID` at ~1.2 GB RAM) carry heavier memory and latency costs while still missing East/SE Asian romanizations or dropping on very short inputs.
 
-`lect` uses a two-stage neural cascade compiled into a native Rust extension (runtime AVX2/FMA/F16C SIMD with dynamic INT8 microkernels on x86-64, and a portable FP32 fallback on ARM64 and non-AVX2 CPUs):
+`lect` uses a two-stage neural cascade compiled into a native Rust extension with runtime SIMD dispatch across x86-64 (AVX2/FMA/F16C + dynamic `u7 x i8` INT8 microkernels), ARM64 (NEON + dotprod `sdot` INT8 microkernels), and WebAssembly (`simd128` 4-bit/INT8 kernels), with a portable FP32 fallback elsewhere:
 
-- **Stage-1 (`HashLinear UINT4`, 28.22 MB)**: A 4-bit asymmetric quantized `1M x 48` hashed n-gram linear model paired with UTS #39 mixed-script homoglyph skeleton restoration and a 50-dim Unicode structural feature vector. About 72.5% of clean prose exits here directly.
-- **Stage-2 (`FP16 ByteCNN`, 3.17 MB on disk)**: A 3-block dilated depthwise-separable UTF-8 byte 1D-CNN with a dedicated binary noise head, distilled from a cross-architecture teacher ensemble (`HashLinear + xlm-roberta-base`). Stage-2 runs only on short, ambiguous, noisy, or non-prose inputs, and is packed into cache-line-aligned `u7 x i8` INT8 panels on x86-64 AVX2 CPUs.
+- **Stage-1 (`HashLinear UINT4`, 28.22 MB)**: A 4-bit asymmetric quantized `1M x 48` hashed n-gram linear model paired with UTS #39 mixed-script homoglyph skeleton restoration, 50-dim Unicode structural features, and `O(1)` multi-window sampling for long documents. Over 92% of clean formal prose exits here directly.
+- **Stage-2 (`FP16 ByteCNN`, 3.17 MB on disk)**: A 3-block dilated depthwise-separable UTF-8 byte 1D-CNN with a dedicated binary noise head, distilled via exact-LSE Top-16 soft targets from a 3-way cross-architecture teacher ensemble (`HashLinear + xlm-roberta-base + Glot500-base`). Stage-2 runs only on short, ambiguous, noisy, or non-prose inputs, and is packed into cache-line-aligned INT8 panels on AVX2 and ARM64 dotprod CPUs.
 
 | Footprint (`lect` default cascade, Ryzen 5 5600X AVX2) | Value |
 | :--- | :--- |
 | Python runtime dependencies | 0 (no PyTorch, ONNX Runtime, or NumPy) |
-| Wheel size (`cp310-abi3`, Python >= 3.10) | ~430–510 KB |
+| Wheel size (`cp310-abi3`, Python >= 3.10; manylinux/musllinux/macOS/Windows) | ~430–530 KB |
 | Model bundle on disk | 31.41 MB (28.22 MB `fast` Stage-1-only variant) |
-| Net RAM (`mmap` zero-copy + Stage-2 weights) | 31.4 MB (26.0 MB `fast` mode) |
-| Cold load time | 16.3 ms (5.2 ms `fast` mode) |
-| Direct `Detector.detect()` latency (short / long P50) | 5.8 µs / 18.3 µs (~260 µs short P95 when Stage-2 runs; 3.8 µs / 11.6 µs flat in `fast` mode) |
-| Multi-core `Detector.detect_batch()` throughput (6C/12T) | 118k lines/s `auto` short; 1.87M lines/s `fast` short, 520k lines/s `fast` long |
+| Net RAM (`mmap` zero-copy + Stage-2 weights, post-warmup) | 34.3 MB (28.2 MB `fast` mode) |
+| Cold load time (direct `Detector()`) | 14.8 ms (< 1 ms `fast` mode) |
+| Direct `Detector.detect()` latency (short / long P50) | 4.9 µs / 6.3 µs (~290–335 µs short P95 when Stage-2 runs; 2.6 µs / 6.6 µs flat in `fast` mode; ~31 µs on 1 MB docs) |
+| Multi-core `Detector.detect_batch()` throughput (6C/12T) | 183k lines/s `auto` short; 1.66M lines/s `fast` short, 549k lines/s `fast` long |
 | Supported classes | 122 (95 native + 25 informal romanizations + `zxx`/`und`) |
 
 ## Installation
@@ -48,7 +48,7 @@ uv add lect
 cargo add lect
 ```
 
-On first use, `lect` automatically downloads the SHA-256 verified `lect_v04.lect` bundle (31.41 MB) into `~/.cache/lect/` from Hugging Face, with automatic fallback to GitHub Releases. For Docker images or offline environments:
+On first use, `lect` automatically downloads the SHA-256 verified `lect_v05.lect` bundle (31.41 MB) into `~/.cache/lect/` from Hugging Face, with automatic fallback to GitHub Releases. For Docker images or offline environments:
 
 ```bash
 lect download                    # pre-download default cascade bundle (31.41 MB)
@@ -57,7 +57,7 @@ lect download --variant fast     # optional Stage-1-only bundle (28.22 MB)
 
 Custom mirrors and offline paths are configured via environment variables:
 
-- `LECT_MODEL_PATH=/path/to/lect_v04.lect`: load a local bundle with no network access
+- `LECT_MODEL_PATH=/path/to/lect_v05.lect`: load a local bundle with no network access
 - `LECT_CACHE_DIR=/path/to/cache`: override the default `~/.cache/lect` cache directory
 - `HF_ENDPOINT=https://hf-mirror.com`: use a custom Hugging Face mirror
 - `LECT_MIRROR_URLS=https://mirror.internal/lect`: comma-separated custom mirror base URLs
@@ -94,7 +94,11 @@ top3 = lect.detect_top_k("Guten Morgen, wie geht es dir?", k=3)
 # High-throughput batch inference (multi-core Rayon, Python GIL released)
 results = lect.detect_batch(["hello world", "chotto matte kudasai", "kevin71@hotmail.com"])
 
-# Stage-1-only mode (flat ~3.8 us short P50, 1.87M lines/s batch)
+# Multi-language document segmentation (character spans with language/noise labels)
+segs = lect.detect_segments("Hello world. Bonjour tout le monde. 今天天气真好。")
+# -> [Segment(en, 0..12), Segment(fr, 13..35), Segment(zh, 36..43)]
+
+# Stage-1-only mode (flat ~2.6-5.4 us short P50, 1.66M lines/s batch)
 fast_res = lect.detect("Bonjour tout le monde", mode="fast")
 ```
 
@@ -105,6 +109,7 @@ lect "ni zai gan ma ne"
 # zho_Latn    91.0% [zh, romanized]
 
 lect --top-k 3 --json "chotto matte kudasai"
+lect --segments "Hello world. Bonjour tout le monde. 今天天气真好。"
 cat messages.txt | lect --mode fast
 lect info
 lect languages
@@ -115,7 +120,7 @@ lect languages
 ```rust
 use lect::{DetectOptions, Detector, Mode};
 
-let detector = Detector::from_file("lect_v04.lect")?;
+let detector = Detector::from_file("lect_v05.lect")?;
 let res = detector.detect("ni zai gan ma ne, deng wo yi xia");
 assert_eq!(res.label, "zho_Latn");
 assert!(res.is_romanized);
@@ -125,9 +130,13 @@ let opts = DetectOptions::default()
     .with_candidates(&["en", "fr", "de"]);
 let res = detector.detect_with("c'est bon", &opts);
 assert_eq!(res.iso639_1, Some("fr"));
+
+// Multi-language span segmentation
+let segs = detector.detect_segments("Hello world. Bonjour tout le monde. 今天天气真好。");
+assert_eq!(segs.len(), 3);
 ```
 
-See [crates/lect/README.md](crates/lect/README.md) and [docs.rs/lect](https://docs.rs/lect) for Rust bundle URLs, SHA-256 digests, `from_bytes`, and feature flags (`default = ["rayon"]`).
+See [crates/lect/README.md](crates/lect/README.md) and [docs.rs/lect](https://docs.rs/lect) for Rust bundle URLs, SHA-256 digests, single-handle verified loading (`from_file_verified`), `from_bytes`, and feature flags (`default = ["rayon"]`).
 
 ## Supported Taxonomy (122 Classes)
 
@@ -148,9 +157,9 @@ Because `lect` classifies 122 labels while `lingua` (75), `eld` (60), and `paplu
 
 | External Benchmark | Competitor / SOTA Reference | `lect` (`fast`, 28.2 MB) | **`lect` (`auto`, 31.4 MB)** |
 | :--- | :--- | :---: | :---: |
-| **`lingua` Official 75-Lang**<br>(225,000 rows: sent / pairs / words) | `lingua-high` (~1.37 GB RAM): **86.42%**<br>*(96.04 / 88.95 / 74.26)* | **86.50%** *(75L)*<br>85.22% *(122L open-set)* | **86.97%** *(75L: **97.13 / 88.98 / 74.81**)*<br>85.94% *(122L open-set)* |
-| **`papluca` HF LID Benchmark**<br>(10,000 rows, 20 languages) | `glotlid_v4` (745 MB): 99.48%<br>`xlm-roberta` (1.1 GB): **99.60%** | 99.45% *(122L open-set)* | **99.57%** *(20L)*<br>99.50% *(122L open-set)* |
-| **`eld` Official 5-Suite**<br>(228,864 rows: tweets / big / sent / pairs / words) | `eldc v3` (60L home turf): **94.69%**<br>*(big 99.32, sent 98.96, 1w **82.01**)* | 94.06% *(60L)*<br>92.69% *(122L open-set)* | 94.28% *(60L: big **99.55**, sent **99.36**, 1w 79.86)*<br>93.03% *(122L open-set)* |
+| **`lingua` Official 75-Lang**<br>(225,000 rows: sent / pairs / words) | `lingua-high` (~1.37 GB RAM): 86.42%<br>*(96.04 / 88.95 / 74.26)* | 89.25% *(75L: 97.11 / **91.02** / 79.60)*<br>**88.63%** *(122L open-set)* | **89.27%** *(75L: **97.21** / 90.97 / **79.61**)*<br>88.59% *(122L open-set)* |
+| **`papluca` HF LID Benchmark**<br>(10,000 rows, 20 languages) | `glotlid_v4` (745 MB): 99.48%<br>`xlm-roberta` (1.1 GB): **99.60%** | 99.54% *(20L)*<br>99.46% *(122L open-set)* | 99.57% *(20L)*<br>99.52% *(122L open-set)* |
+| **`eld` Official 5-Suite**<br>(228,864 rows: tweets / big / sent / pairs / words) | `eldc v3` (60L home turf): 94.69%<br>*(tweets **99.85**, big 99.32, sent 98.96, pairs 93.30, 1w 82.01)* | 95.42% *(60L: 1w **83.92**)*<br>94.45% *(122L open-set)* | **95.45%** *(60L: big **99.57**, sent **99.34**, pairs **94.69**, 1w 83.91)*<br>**94.47%** *(122L open-set)* |
 
 ### 2. Multi-Track Evaluation (`LectBench-Full v0.2`, 69,605 Samples)
 
@@ -159,7 +168,7 @@ Third-party suites like `lingua`, `papluca`, and `eld` cover clean native text w
 **How `LectBench-Full v0.2` is constructed (why it is not a self-written test set):**
 - **98.8% (68,795 / 69,605 rows)** is drawn directly from **12 pinned public academic and industry benchmarks** (`FLORES+`, `CommonLID`, `WiLI-2018`, `UDHR-LID`, `Tatoeba`, `AI4Bharat Bhasha-Abhijnaanam`, `CHALIS`, `LinCE`, `Darija` and `Levantine Arabizi`, and `HSK Pinyin`).
 - Only **1.2% (810 rows)** is a CC0 curated supplement covering specific gaps absent from existing datasets (such as compact toneless pinyin, code/SQL snippets, and `zho_Hans`/`zho_Hant`/`yue_Hant` edge cases).
-- **Anti-contamination**: `lect` training data is drawn strictly from **source-disjoint corpora** (`HPLT 2.0`, `OPUS-100`, `FineWeb-2`) and filtered against a frozen **15.9M-hash decontamination index** (1,007,387 exact hashes + 14,938,892 30-char shingles). Every dataset revision, SHA-256 checksum, and sample count is recorded in [bench/MANIFEST.json](bench/MANIFEST.json).
+- **Anti-contamination**: `lect` training data is drawn strictly from **source-disjoint corpora** (`HPLT 2.0`, `OPUS-100`, `FineWeb-2`) and filtered against a frozen decontamination index (exact hashes, short 6–11 char exact hashes, space-folded romanization hashes, and 30-char shingles). Every dataset revision, SHA-256 checksum, and sample count is recorded in [bench/MANIFEST.json](bench/MANIFEST.json).
 
 #### Track & Metric Guide
 
@@ -180,56 +189,56 @@ Third-party suites like `lingua`, `papluca`, and `eld` cover clean native text w
 
 | Model | Labels | T1 Formal<br>F1 / Acc | T2 Web<br>F1 / Acc | T3 Short<br>F1 / Acc | `1–10` chars<br>Acc | T3 ECE<br>(lower is better) |
 | :--- | ---: | :---: | :---: | :---: | :---: | ---: |
-| `eldc` | 60 | 98.8% / 98.9% | 90.4% / 93.7% | **95.3% / 94.8%** | **82.0%** | 0.156 |
+| `eldc` | 60 | 98.8% / **98.9%** | 90.4% / **93.7%** | **95.3% / 94.8%** | 82.0% | 0.156 |
 | `lingua_high` | 75 | 98.3% / 98.1% | 88.8% / 89.9% | 90.8% / 89.4% | 71.6% | 0.137 |
 | `fasttext_176_bin` | 176 | 97.1% / 96.9% | 83.3% / 86.3% | 86.8% / 86.5% | 70.6% | 0.047 |
 | `openlid_v3` | 195 | 98.8% / 98.6% | 83.2% / 83.8% | 87.6% / 85.3% | 57.8% | 0.071 |
 | `glotlid_v4` | 2401 | **98.9%** / 98.7% | 88.5% / 89.3% | 93.0% / 90.2% | 69.9% | 0.020 |
 | `py3langid` | 140 | 98.5% / 98.1% | 87.5% / 87.3% | 91.0% / 89.3% | 66.9% | 0.091 |
-| `lect` (`fast`) | 122 | 98.9% / 98.7% | 90.9% / 91.5% | 94.5% / 93.7% | 80.2% | **0.016** |
-| **`lect` (`auto`)** | **122** | **98.8% / 98.7%** | **91.5%** / 92.4% | 94.7% / 94.0% | 81.0% | 0.019 |
+| `lect` (`fast`) | 122 | 98.8% / 98.6% | 93.0% / 92.8% | 95.1% / 94.4% | 82.7% | 0.022 |
+| **`lect` (`auto`)** | 122 | **98.9%** / 98.8% | **93.6%** / 93.4% | 95.2% / 94.6% | **83.1%** | **0.017** |
 
 #### Romanization, Orthography, Code-Switching, Noise & Priors
 
-| Model | T4 Romanized<br>F1 [Acc] | T5 Orthog<br>Strict Acc | T6 Mixed<br>All Acc | T7 Noise<br>pAUC@10% | T7 Rec<br>@2% / 5% FPR | T8 Prior<br>Acc |
+| Model | T4 Romanized<br>All-32 (Covered) F1 | T5 Orthog<br>Strict Acc | T6 Mixed<br>All Acc | T7 Noise<br>pAUC@10% | T7 Rec<br>@1% / 2% / 5% FPR | T8 Prior<br>Acc |
 | :--- | :---: | :---: | :---: | ---: | :---: | :---: |
-| `eldc` | 0.0% [0.0%] | 74.6% | 77.9% | 0.374 | 21.3% / 48.3% | 75.2% |
-| `lingua_high` | 0.0% [0.0%] | 75.6% | 61.6% | 0.511 | 20.8% / 56.4% | 73.0% |
-| `fasttext_176_bin` | 0.0% [0.0%] | 68.1% | 80.0% | 0.044 | 0.3% / 3.7% | 76.0% |
-| `openlid_v3` | 1.3% [1.0%] | 66.5% | 60.3% | 0.531 | 35.9% / 58.8% | 64.8% |
-| `glotlid_v4` | 49.1% [59.2%] | 78.1% | 76.8% | 0.780 | 69.6% / 85.8% | 81.6% |
-| `py3langid` | 0.0% [0.0%] | 68.0% | 61.0% | 0.900 | 87.4% / 97.9% | 73.0% |
-| `lect` (`fast`) | 59.8% [64.9%] | 90.6% | 87.9% | 0.921 | **97.6%** / **97.8%** | 88.2% |
-| **`lect` (`auto`)** | **61.8% [66.3%]** | **92.0%** | **92.6%** | **0.968** | 97.1% / 97.4% | **89.2%** |
+| `eldc` | 0.0% (0.0%) | 74.8% | 77.9% | 0.374 | 10.6% / 21.3% / 48.3% | 75.2% |
+| `lingua_high` | 0.0% (0.0%) | 75.9% | 61.6% | 0.511 | 10.4% / 20.8% / 56.4% | 73.0% |
+| `fasttext_176_bin` | 0.0% (0.0%) | 68.2% | 80.0% | 0.044 | 0.0% / 0.3% / 3.7% | 76.0% |
+| `openlid_v3` | 1.3% (45.6% / 1L) | 66.5% | 60.3% | 0.531 | 16.7% / 35.9% / 58.8% | 64.8% |
+| `glotlid_v4` | 49.1% (**93.9%** / 18L) | 78.1% | 76.8% | 0.780 | 47.7% / 69.6% / 85.8% | 81.6% |
+| `py3langid` | 0.0% (0.0%) | 68.3% | 61.0% | 0.900 | 70.0% / 87.4% / 97.9% | 73.0% |
+| `lect` (`fast`) | 61.5% (89.6% / 25L) | 91.1% | 89.4% | 0.953 | 88.8% / 96.9% / 97.2% | **90.4%** |
+| **`lect` (`auto`)** | **63.1%** (91.1% / 25L) | **92.4%** | **92.0%** | **0.978** | **96.8% / 97.5% / 98.0%** | **90.4%** |
 
-*On the 25 romanized languages covered by `lect`'s taxonomy, T4 reaches **89.0% Macro-F1 / 87.4% Acc** (including 98.6% spaced and 97.5% compact pinyin, 95.0% romaji, 82.7% real Arabizi vs `glotlid_v4`'s 81.0%, and 90.0% Russian Latin). Full per-subtrack results are in [bench/reports/v04_full.md](bench/reports/v04_full.md).*
+*T4 includes all 32 romanized languages from the upstream public suites (including 7 minority Indian languages from Bhasha-Abhijnaanam outside `lect`'s 122-class taxonomy, which cap `lect`'s All-32 F1 ceiling at 78.1%). Across its 25 covered romanizations, `lect` reaches 91.1% Macro-F1 / 89.3% Acc (98.6% spaced and 100.0% compact pinyin, 100.0% romaji, 98.0% Korean Latin, 96.0% Russian Latin, 91.8% real Indic Latin, and 86.7% real Arabizi vs `glotlid_v4`'s 81.0%). Full per-subtrack results across all 12 models are in [bench/reports/v05_full.md](bench/reports/v05_full.md).*
 
 ### 3. Single-Thread CPU Footprint (`LectBench` Uniform Harness, Ryzen 5 5600X)
 
-All libraries below are measured inside the same isolated single-thread benchmark adapter subprocess:
+All libraries below are measured inside the same isolated single-thread benchmark adapter subprocess (`Warmup RSS` is post-warmup net RSS delta before the 69.6k harness buffer):
 
-| Model | Disk (MB) | Net RAM (MB) | Short P50 / P95 (µs) | Long P50 / P95 (µs) |
+| Model | Disk (MB) | Warmup RSS (MB) | Short P50 / P95 (µs) | Long P50 / P95 (µs) |
 | :--- | ---: | ---: | :---: | :---: |
-| `eldc` | 70.86 | ~64 total | 4.8 / 10.8 | 14.3 / 20.9 |
-| `lingua_high` | 290.58 | ~1,370 full | 115.7 / 759.1 | 1,652.6 / 3,171.2 |
-| `fasttext_176_bin` | 125.19 | 131.3 | 19.2 / 29.7 | 75.0 / 141.9 |
-| `openlid_v3` | 1,175.47 | 1,223.9 | 73.0 / 112.6 | 358.6 / 497.7 |
-| `glotlid_v4` | 744.94 | 761.3 | 158.7 / 242.0 | 340.8 / 489.4 |
-| `py3langid` | 4.37 | 73.1 | 66.2 / 90.4 | 217.4 / 339.2 |
-| `lect` (`fast`) | 28.22 | 26.0 | 5.6 / 8.7 | 17.4 / 30.7 |
-| **`lect` (`auto`)** | **31.41** | **31.4** | **7.2 / 253.2** | **18.9 / 1,658.5** |
+| `eldc` | 70.86 | 7.3 *(lazy; ~64 full)* | 5.6 / 20.5 | **14.2 / 20.6** |
+| `lingua_high` | 290.58 | 108.5 *(~1,370 full)* | 108.5 / 659.8 | 1,732.2 / 2,883.6 |
+| `fasttext_176_bin` | 125.19 | 131.7 | 29.1 / 46.0 | 99.8 / 145.3 |
+| `openlid_v3` | 1,175.47 | 1,224.0 | 79.2 / 111.8 | 417.2 / 590.2 |
+| `glotlid_v4` | 744.94 | 751.8 | 164.1 / 245.9 | 406.8 / 516.1 |
+| `py3langid` | **4.37** | 73.6 | 73.0 / 145.1 | 250.6 / 426.6 |
+| `lect` (`fast`) | 28.22 | 28.2 | **5.4 / 8.0** | 14.4 / 22.2 |
+| **`lect` (`auto`)** | 31.41 | 34.3 | 9.1 / 304.6 | 19.9 / 1,736.2 |
 
-*Outside the benchmark adapter, direct Python `Detector.detect()` P50 is **3.8 µs** short / **11.6 µs** long (`fast`) and **5.8 µs** short / **18.3 µs** long (`auto`, ~260 µs short P95 when Stage-2 triggers). Multi-core `Detector.detect_batch()` reaches **1.87M lines/s** (`fast` short), **520k lines/s** (`fast` long), and **118k lines/s** (`auto` short) on 6 cores.*
+*Outside the benchmark adapter, direct Python `Detector.detect()` P50 is **2.6 µs** short / **6.6 µs** long (`fast`) and **4.9 µs** short / **6.3 µs** long (`auto`, ~290–335 µs short P95 when Stage-2 triggers; ~31 µs on 1 MB documents via `O(1)` multi-window sampling). Multi-core `Detector.detect_batch()` reaches **1.66M lines/s** (`fast` short), **549k lines/s** (`fast` long), and **183k lines/s** (`auto` short) on 6 cores.*
 
-![Accuracy vs. Length](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/v04_length_full.png)
-![Noise Abstention Partial ROC](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/v04_roc_full.png)
+![Accuracy vs. Length](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/v05_length_full.png)
+![Noise Abstention Partial ROC](https://raw.githubusercontent.com/LiJiaHua1024/lect/main/bench/reports/v05_roc_full.png)
 
 ### 4. Known Trade-offs
 
-- **Single-word native lookup**: On 60-language native single words (`eld` single-words: 82.0% vs 79.9%) and Shared-54 short text (95.3% vs 94.7% F1), `eldc` still leads with flat tail latency, at the cost of 0% romanization support and low noise abstention.
 - **Taxonomy scope**: `lect` targets 122 mainstream native and romanized classes. If you need 2,000+ low-resource languages or minority South Asian romanized dialects outside those 122 classes, use `GlotLID`.
-- **Two-stage tail latency**: About 72.5% of clean prose exits Stage-1 in microseconds; short, ambiguous, or noisy inputs escalate to Stage-2 (~250–300 µs short, ~1.6 ms long). Use `mode="fast"` when a flat latency budget matters more than Stage-2 accuracy on noisy/short edge cases.
-- **SIMD hardware targets**: Explicit AVX2+FMA+F16C and `u7 x i8` INT8 microkernels target x86-64 CPUs; ARM64 / Apple Silicon and older x86 CPUs run a portable FP32 `matrixmultiply` fallback with the same zero-copy Rust feature pipeline and Rayon batching.
+- **Two-stage tail latency**: Over 92% of clean formal prose exits Stage-1 in microseconds; short, ambiguous, or noisy inputs escalate to Stage-2 (~290–335 µs short, ~1.7 ms long). Use `mode="fast"` (28.2 MB, 5.4 / 8.0 µs short P50 / P95, 95.42% on `eld` 60L and 89.25% on `lingua` 75L) when a flat latency budget matters more than Stage-2 noise/short edge cases.
+- **Native single-thread T3 ceiling**: On Shared-54 short text (`T3`), 60-language `eldc` remains slightly ahead on overall F1 (95.3% vs 95.2%) with flat tail latency, while `lect` leads on `1–10` char accuracy (83.1% vs 82.0%), `eld` 60L (95.45% vs 94.69%), `T2 Web` (+3.2 pp F1), calibration (`ECE` 0.017 vs 0.156), romanization, and noise abstention.
+- **SIMD hardware targets**: Explicit SIMD microkernels cover x86-64 (AVX2+FMA+F16C + `VPMADDUBSW`), ARM64 (NEON + dotprod `sdot`), and WebAssembly (`simd128`). Older CPUs without those extensions run a portable FP32 `matrixmultiply` fallback with the same zero-copy Rust feature pipeline and Rayon batching.
 
 ## Development
 

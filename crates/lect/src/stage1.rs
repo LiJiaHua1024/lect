@@ -3,7 +3,7 @@
 use crate::bundle::{LectBundle, TensorSpan};
 use crate::qgemm::{PackedI8Matrix, gemv_u7_i8_bias_scale};
 use crate::simd::{
-    emb_bag_i8_mean, emb_bag_u4_mean, gemv_f32_bias_scale, has_avx2_fma, layernorm_f32_inplace,
+    emb_bag_i8_mean, emb_bag_u4_mean, gemv_f32_bias_scale, has_fast_qgemm, layernorm_f32_inplace,
     silu_inplace,
 };
 
@@ -153,7 +153,7 @@ impl Stage1Spans {
             .ok_or("s1.fc2_w size overflow")?;
         let fc2_w = bundle.span_exact("s1.fc2_w", "f32", fc2_len)?;
         let fc2_b = bundle.span_exact("s1.fc2_b", "f32", h.num_classes)?;
-        let use_i8 = has_avx2_fma();
+        let use_i8 = has_fast_qgemm();
         let fc1_q = if use_i8 {
             Some(PackedI8Matrix::from_nk_f32(
                 bundle.slice_f32(fc1_w),
