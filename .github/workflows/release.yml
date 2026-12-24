@@ -138,15 +138,45 @@ jobs:
       contents: write
       id-token: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: python3 {0}
+        run: |
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ.get("GITHUB_REF_NAME", "").strip()
+          ver = tag[1:] if tag.startswith("v") else tag
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").is_file() else ""
+          out_file = Path(os.environ["GITHUB_OUTPUT"])
+
+          m = re.search(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:\s*https?://|\Z)",
+              changelog,
+              flags=re.MULTILINE | re.DOTALL,
+          )
+          body = m.group(1).strip() if m else ""
+          if body:
+              link_m = re.search(rf"^\[{re.escape(ver)}\]:\s*(\S+)", changelog, flags=re.MULTILINE)
+              if link_m:
+                  body = f"{body}\n\n**Full Changelog**: {link_m.group(1)}"
+              Path("release_notes.md").write_text(body + "\n", encoding="utf-8")
+              with out_file.open("a", encoding="utf-8") as fh:
+                  fh.write("body_path=release_notes.md\n")
+          else:
+              with out_file.open("a", encoding="utf-8") as fh:
+                  fh.write("body_path=\n")
       - name: Attach wheels to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
       - name: Publish to PyPI (Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
