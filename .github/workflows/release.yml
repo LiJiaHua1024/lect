@@ -110,6 +110,16 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist -i python
           sccache: true
+      - name: Setup uv for macOS arm64 wheel smoke test
+        if: matrix.target == 'aarch64'
+        uses: astral-sh/setup-uv@v5
+      - name: Test built macOS arm64 wheel
+        if: matrix.target == 'aarch64'
+        run: |
+          uv venv /tmp/test-venv --python 3.12
+          uv pip install --python /tmp/test-venv/bin/python pytest dist/*.whl
+          /tmp/test-venv/bin/lect download --quiet
+          /tmp/test-venv/bin/pytest -q tests/test_lect_api.py
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-${{ matrix.target }}
